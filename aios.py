@@ -3201,8 +3201,12 @@ async def install_a2a_tools(k: Kernel, specs: list[str]) -> list[str]:
         name, _, url = spec.partition("=")
         if not (re.fullmatch(aios_a2a.NAME_RE, name) and url):
             raise ValueError(f"--a2a expects NAME=URL (NAME: letters, digits, - or _), not {spec!r}")
-        token = os.environ.get("AIOS_A2A_TOKEN_" + name.upper().replace("-", "_"))
-        client = aios_a2a.Client(url, token)
+        env = name.upper().replace("-", "_")
+        token = os.environ.get("AIOS_A2A_TOKEN_" + env)
+        pq = os.environ.get("AIOS_A2A_PQ", "auto").lower()
+        if pq not in ("auto", "require", "off"):
+            raise ValueError("$AIOS_A2A_PQ must be auto, require or off")
+        client = aios_a2a.Client(url, token, pq=pq, pq_pin=os.environ.get("AIOS_A2A_PQ_PIN_" + env))
         card = await asyncio.to_thread(client.card)
         about = " ".join(str(card.get("description") or "").split())[:300]
 
@@ -3233,9 +3237,11 @@ async def install_a2a_tools(k: Kernel, specs: list[str]) -> list[str]:
 
 async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=None, budget: Budget | None = None,
                     port: int = 8770, description: str = "", timeout: float = 300, token: str | None = None,
-                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=()):
+                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=(), pq: str = "auto"):
     """Serve one policy agent over A2A on 127.0.0.1 (see aios_a2a). Each request is a fresh, tainted
-    run with that agent's permissions; nobody can approve risky calls."""
+    run with that agent's permissions; nobody can approve risky calls. pq: auto / require / off:
+    offer post-quantum sealing with the home's identity (made if missing)."""
+    import aios_pqc
     import secrets
     global WORKSPACE
     base = Path(home).resolve()
@@ -3246,8 +3252,14 @@ async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=No
     install_agent_tools(k, policy)
     shown = token is None
     token = token or secrets.token_urlsafe(32)
+    ident = aios_pqc.home_identity(base, create=True) if pq != "off" else None
     srv = make_a2a_server(k, agent_name, policy, budget, token, port, description, timeout, daily_tokens, daily_cost,
-                          push_to)
+                          push_to, pq=ident, pq_require=pq == "require")
+    if ident:
+        print(f"[aios] AIOS callers seal requests post-quantum ({'ML-KEM-768+X25519' if ident.hybrid else 'X25519'}); "
+              f"key {ident.fp} (callers pin it with AIOS_A2A_PQ_PIN_<NAME>={ident.fp})", file=sys.stderr)
+    elif pq != "off":
+        print(f"[aios] no post-quantum sealing: {aios_pqc.describe()}", file=sys.stderr)
     print(f"[aios] A2A agent '{agent_name}' at http://127.0.0.1:{srv.port}/ (data in {base})"
           + (f"\n  token (callers send 'Authorization: Bearer <token>'): {token}" if shown else
              "\n  token from $AIOS_A2A_TOKEN") + "\n  Ctrl+C to stop.", file=sys.stderr)
@@ -3263,7 +3275,8 @@ async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=No
 
 def make_a2a_server(k: Kernel, agent_name: str, policy: dict | None, budget: Budget | None, token: str,
                     port: int = 8770, description: str = "", timeout: float = 300,
-                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=()):
+                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=(),
+                    pq=None, pq_require: bool = False):
     """Start the A2A server for one policy agent on the running loop (see a2a_serve). daily_tokens /
     daily_cost: what all requests together may use in any 24 hours (callers are strangers). push_to:
     URL patterns push notifications may be sent to (none: push is off)."""
@@ -3288,7 +3301,7 @@ def make_a2a_server(k: Kernel, agent_name: str, policy: dict | None, budget: Bud
         return await k._run(agent, text, b)
 
     return aios_a2a.Server(agent_name, description or f"The AIOS agent '{agent_name}'.", token, run, make_agent,
-                           asyncio.get_running_loop(), port, timeout, push_to).start()
+                           asyncio.get_running_loop(), port, timeout, push_to, pq=pq, pq_require=pq_require).start()
 
 
 def make_bot_answerer(k: Kernel, agent_name: str, policy: dict | None, budget: Budget | None,
@@ -4148,12 +4161,19 @@ async def daemon(home: str = ".", policy: dict | None = None, provider=None, bud
         print(f"[aios] audit entries are copied to {audit_sink}", file=sys.stderr)
 
     def anchor_now():  # chain head to a file aios.db cannot reach; a failed check is an alert
-        r = aios_auditout.anchor(k.store.db, anchor_path)
+        r = aios_auditout.anchor(k.store.db, anchor_path, identity=identity)
         if r["problem"]:
             al = wd.alert(k.store.db, "audit-tampered", "anchors", f"{r['problem']}. Not anchored; run "
                           f"`aios audit --verify --anchors {anchor_path}`.")
             if al:
                 print(f"[aios] ALERT {al['severity']} {al['rule']}: {al['detail']}", file=sys.stderr)
+    identity = None
+    if anchor_path:  # anchors are signed (ML-DSA-65+Ed25519) when this home has an identity
+        import aios_pqc
+        try:
+            identity = aios_pqc.home_identity(base)
+        except (OSError, aios_pqc.PQError) as e:
+            print(f"[aios] identity: {e}; anchors stay unsigned", file=sys.stderr)
     beat_info = f"pid={os.getpid()} tick={tick_seconds:g} timeout={timeout:g}"
     next_anchor = time.monotonic()
     next_tidy = time.monotonic() + CONSOLIDATE_DELAY  # sleep-time memory consolidation: first round
@@ -4258,7 +4278,7 @@ async def swarm_cmd(policy: dict | None, tasks_path: str, default_agent: str | N
                     a2a_specs: list[str] | None = None, timeout: float | None = None,
                     workers: int = 1, worker_argv: list[str] | None = None, nodes: str | None = None,
                     node_cert: str | None = None, node_key: str | None = None,
-                    node_keys: str | None = None) -> int:
+                    node_keys: str | None = None, node_pq: str = "auto") -> int:
     """`aios swarm`: fan a task file out to policy agents, results streamed as JSON lines. The file is
     read lazily (only when a helper is free), so it can be any length. The tasks are the operator's
     own, so helpers run untainted (their auto_paths apply), audited under the name 'swarm'.
@@ -4270,18 +4290,32 @@ async def swarm_cmd(policy: dict | None, tasks_path: str, default_agent: str | N
         hub = None
         if nodes:
             import aios_node
+            import aios_pqc
             hub = aios_node.Hub()
             host, port = aios_node.parse_listen(nodes)
+            ident = None
+            if node_pq != "off":  # seal node traffic with ML-KEM-768+X25519 (see aios_node)
+                ident = aios_pqc.home_identity(Path(home).resolve(), create=True)
+                if ident is None:
+                    print(f"[aios] node traffic is TLS only: post-quantum sealing {aios_pqc.describe()}",
+                          file=sys.stderr)
+            pq_require = node_pq == "require"
             if node_keys:
                 keys = aios_node.NodeKeys(node_keys)
-                hub_srv = aios_node.HubServer(hub, None, host, port, node_cert, node_key, keys).start()
+                hub_srv = aios_node.HubServer(hub, None, host, port, node_cert, node_key, keys,
+                                              pq=ident, pq_require=pq_require).start()
                 shown = "<that node's token from aios node-keys add>"
             else:
                 token = os.environ.get("AIOS_NODE_TOKEN") or aios_node.new_token()
-                hub_srv = aios_node.HubServer(hub, token, host, port, node_cert, node_key).start()
+                hub_srv = aios_node.HubServer(hub, token, host, port, node_cert, node_key,
+                                              pq=ident, pq_require=pq_require).start()
                 shown = token if not os.environ.get("AIOS_NODE_TOKEN") else "$AIOS_NODE_TOKEN"
+            pin = f" --head-pq-pin {ident.fp}" if ident else ""
+            if ident:
+                print(f"[aios] node traffic is sealed ({'ML-KEM-768+X25519' if ident.hybrid else 'X25519 only'}); "
+                      f"head key {ident.fp}", file=sys.stderr)
             print(f"[aios] waiting for nodes at {hub_srv.url}/ ; on each worker machine run:\n"
-                  f"  AIOS_NODE_TOKEN={shown} aios node --head {hub_srv.url} --policy <same policy> "
+                  f"  AIOS_NODE_TOKEN={shown} aios node --head {hub_srv.url}{pin} --policy <same policy> "
                   "--parallel N", file=sys.stderr)
         if a2a_specs:
             await install_a2a_tools(k, a2a_specs)
@@ -4352,7 +4386,7 @@ async def node_cmd(head: str, token: str | None, name: str, policy: dict | None,
                    budget: Budget | None = None, parallel: int = 8, timeout: float = SWARM_TIMEOUT,
                    once: bool = False, cafile: str | None = None, approve_timeout: float | None = None,
                    a2a_specs: list[str] | None = None, move_below_mem: float | None = None,
-                   drain_wait: float | None = None, drain=None) -> int:
+                   drain_wait: float | None = None, drain=None, pq: str = "auto", pq_pin: str | None = None) -> int:
     """`aios node`: run tasks a head (`aios swarm --nodes`) hands out, as this machine's own policy
     agents: its permissions, scopes, sandbox, approvals, model and budget, audited in its own aios.db
     under the name 'node'. Each swarm the head runs gets its own ledger (--swarm-max-tokens) and call
@@ -4365,7 +4399,10 @@ async def node_cmd(head: str, token: str | None, name: str, policy: dict | None,
     import aios_node
     import aios_swarm as sw
     try:
-        client = aios_node.HeadClient(head, token or "", cafile)
+        client = aios_node.HeadClient(head, token or "", cafile, pq, pq_pin)
+        if client.check_pq():
+            print(f"[aios] node {name}: requests are sealed to the head's post-quantum key {client.head_pub['fp']}",
+                  file=sys.stderr)
     except (ValueError, OSError) as e:
         print(f"[aios] node: {e}", file=sys.stderr)
         return 2
@@ -4545,6 +4582,7 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
                registry: str | None = None, _use: str | None = None) -> int:
     import aios_skills as sk
     signers = signers or os.environ.get("AIOS_SKILL_SIGNERS") or str(Path(home).resolve() / "allowed_signers")
+    pq_signers = os.environ.get("AIOS_SKILL_PQ_SIGNERS") or str(Path(home).resolve() / "allowed_pq_signers")
     require_signed = require_signed or os.environ.get("AIOS_SKILLS_REQUIRE_SIGNED") == "1"
     registry = registry or os.environ.get("AIOS_SKILL_REGISTRY") or sk.PUBLIC_REGISTRY
 
@@ -4632,17 +4670,29 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
         os.replace(tmp, dest)
         return 0
     if action == "sign":
-        if not key:
-            print("usage: aios skills sign <folder> --key <ssh private key>")
-            return 2
+        import aios_pqc
         try:
-            out = sk.sign(target, key)
-        except sk.SkillError as e:
+            ident = None
+            if not key:  # post-quantum: the home's identity (aios identity --init)
+                ident = aios_pqc.home_identity(Path(home).resolve())
+                if ident is None:
+                    print("usage: aios skills sign <folder> [--key <ssh private key>]: without --key the "
+                          "skill is signed with this home's post-quantum identity, and there is none yet "
+                          f"(aios identity --init; {aios_pqc.describe()})")
+                    return 2
+            elif key.endswith(aios_pqc.IDENTITY_FILE):  # an AIOS identity file instead of an SSH key
+                ident = aios_pqc.Identity.load(key)
+            out = sk.sign_pq(target, ident) if ident else sk.sign(target, key)
+        except (sk.SkillError, aios_pqc.PQError, OSError) as e:
             print(f"cannot sign: {e}")
             return 1
         skill = sk.load(target)
-        print(f"signed {sk.label(skill.name, skill.version)} ({skill.sha256[:12]}) -> {out}\n"
-              "Publish your public key so users can add it to their allowed_signers file.")
+        print(f"signed {sk.label(skill.name, skill.version)} ({skill.sha256[:12]}) -> {out}")
+        if ident:
+            print(f"post-quantum ({'ML-DSA-65+Ed25519' if ident.hybrid else 'Ed25519 only'}), key {ident.fp}.\n"
+                  f"Users add `YOURNAME {ident.fp}` to their allowed_pq_signers file.")
+        else:
+            print("Publish your public key so users can add it to their allowed_signers file.")
         return 0
 
     findings = sk.scan(target)
@@ -4652,10 +4702,10 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
         print(f"invalid skill: {e}")
         return 1
     print(f"{sk.label(skill.name, skill.version)}  sha256 {skill.sha256}")
-    sig_state, sig_detail = sk.verify(skill, signers)
+    sig_state, sig_detail = sk.verify(skill, signers, pq_signers=pq_signers)
     print({"valid": f"  signature: valid, signed by {sig_detail}",
            "unsigned": "  signature: none (unsigned skill)",
-           "unknown-signer": f"  signature: {sig_detail} ({signers})",
+           "unknown-signer": f"  signature: {sig_detail} ({signers}, {pq_signers})",
            "invalid": f"  signature: INVALID: {sig_detail}",
            "unavailable": f"  signature: present but not checked: {sig_detail}"}[sig_state])
     for f in findings:
@@ -4696,24 +4746,35 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
 
 
 def audit_cmd(agent: str | None, n: int, home: str, verify: bool = False, head: str | None = None,
-              anchors: str | None = None, anchor_to: str | None = None) -> int:
+              anchors: str | None = None, anchor_to: str | None = None, signer: str | None = None) -> int:
+    """signer: a public identity file (`aios identity --export`): every anchor must be signed by it.
+    Without it, anchors that carry a signature are checked against this home's own identity."""
     import aios_auditout
+    import aios_pqc
     db = Path(home).resolve() / "aios.db"
     if not db.exists():
         print(f"no audit log: {db} does not exist")
         return 1 if verify or anchor_to else 0
+    try:
+        ident = aios_pqc.home_identity(Path(home).resolve())
+        pub, require = (aios_pqc.load_public(signer), True) if signer else (ident and ident.public(), False)
+    except (OSError, aios_pqc.PQError) as e:
+        print(f"identity: {e}")
+        return 2
     store = Store(str(db))
     if anchor_to:
-        r = aios_auditout.anchor(store.db, anchor_to)
+        r = aios_auditout.anchor(store.db, anchor_to, identity=ident)
         store.db.close()
         if r["problem"]:
             print(f"TAMPERED: {r['problem']}. Nothing anchored.")
             return 1
         print(f"anchored entry {r['id']} ({r['head']}) in {anchor_to}" if r["written"] else
               "nothing new to anchor" if r["head"] else "(audit log is empty)")
+        if r["written"] and ident:
+            print(f"signed by {ident.fp} ({'ML-DSA-65+Ed25519' if ident.hybrid else 'Ed25519'})")
         return 0
     if verify and anchors:
-        a = aios_auditout.verify_anchors(store.db, anchors)
+        a = aios_auditout.verify_anchors(store.db, anchors, pub, require)
         if a["ok"] and head is not None:
             a["chain"] = store.verify_audit(head)
             a["ok"], a["problem"] = a["chain"]["ok"], a["chain"]["problem"]
@@ -4721,7 +4782,8 @@ def audit_cmd(agent: str | None, n: int, home: str, verify: bool = False, head: 
         if not a["ok"]:
             print(f"TAMPERED: {a['problem']}")
             return 1
-        print(f"checked {a['chain']['checked']} chained entries against {a['anchors']} anchors in {anchors}: intact")
+        print(f"checked {a['chain']['checked']} chained entries against {a['anchors']} anchors in {anchors}: intact"
+              + (f"; {a['signed']} signed by {pub['fp']}" if pub else ""))
         print(f"OK. head: {a['chain']['head'] or '(empty log)'}")
         return 0
     if verify:
@@ -4907,6 +4969,36 @@ def status_cmd(home: str, now=None) -> int:
         store.db.close()
 
 
+def identity_cmd(home: str, init: bool = False, classical: bool = False, export: str | None = None) -> int:
+    """`aios identity`: show, make (--init) or export the home's identity (see aios_pqc)."""
+    import aios_pqc
+    path = aios_pqc.identity_path(Path(home).resolve())
+    try:
+        if init:
+            if path.exists():
+                print(f"{path} already exists; it is never replaced (move it away first to make a new one)")
+                ident = aios_pqc.Identity.load(path)
+            else:
+                ident = aios_pqc.Identity.generate(classical=classical)
+                ident.save(path)
+                print(f"made {path} (owner-only; back it up, it is not stored anywhere else)")
+        else:
+            ident = aios_pqc.home_identity(path.parent)
+        if ident is None:
+            print(f"no identity in {path.parent}: aios identity --init\ncrypto here: {aios_pqc.describe()}")
+            return 1
+        if export:
+            Path(export).write_text(json.dumps(ident.public(), indent=1) + "\n", encoding="utf-8")
+            print(f"public identity written to {export}")
+    except (OSError, aios_pqc.PQError) as e:
+        print(f"identity: {e}")
+        return 2
+    print(f"fingerprint: {ident.fp}")
+    print("algorithms:  " + ("ML-DSA-65 + Ed25519 signatures, ML-KEM-768 + X25519 key exchange (post-quantum hybrid)"
+                             if ident.hybrid else "Ed25519 / X25519 (classical only)"))
+    return 0
+
+
 def doctor_cmd(home: str) -> int:
     """What this machine gives AIOS: the isolation each sandbox gets here, which one `auto` picks,
     optional packages, model keys (set or not, never their values) and the state of aios.db.
@@ -4995,6 +5087,15 @@ def doctor_cmd(home: str) -> int:
         .get(level, "unavailable: needs a network namespace, Landlock ABI 4 or sandbox-exec"))
     row("ok" if egress_ok() else "--", "--mcp-egress", "available (HTTPS to listed hosts only)" if egress_ok()
         else "unavailable: needs a network namespace or sandbox-exec")
+    import aios_pqc
+    row({"hybrid": "ok"}.get(aios_pqc.level(), "--"), "post-quantum", aios_pqc.describe())
+    try:
+        ident = aios_pqc.home_identity(Path(home).resolve())
+        row("ok" if ident else "--", "identity", f"{ident.fp} ({'hybrid' if ident.hybrid else 'classical'})"
+            if ident else "none: aios identity --init (signs audit anchors, seals node traffic)")
+    except (OSError, aios_pqc.PQError) as e:
+        row("!!", "identity", str(e))
+        problems += 1
     for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         row("ok" if os.environ.get(var) else "--", var, "set" if os.environ.get(var) else "not set")
     local = ollama_models("http://127.0.0.1:11434", timeout=1)
@@ -5182,6 +5283,10 @@ def parser() -> argparse.ArgumentParser:
     aa.add_argument("--push-to", action="append", default=[], metavar="URL_PATTERN",
                     help="allow push notifications to URLs matching this glob, e.g. 'https://hooks.example.com/a2a/*' "
                          "(repeatable; without it push is off)")
+    aa.add_argument("--pq", choices=["auto", "require", "off"], default="auto",
+                    help="post-quantum sealing for AIOS callers (ML-KEM-768+X25519) with this home's identity, "
+                         "made if missing (auto: offered when cryptography>=48 is installed; require: refuse "
+                         "unsealed requests, so only AIOS callers get in; off)")
     add_daily_flags(aa, "all requests together", "later requests fail")
     add_model_flags(aa)
     co = sub.add_parser("console", help="local web console: audit log, jobs, memory, skills; read-only unless --approve")
@@ -5237,7 +5342,10 @@ def parser() -> argparse.ArgumentParser:
     au.add_argument("--anchors", metavar="FILE", help="with --verify: also check every anchor in this file "
                     "(written by --anchor or the daemon's --anchor)")
     au.add_argument("--anchor", metavar="FILE", help="append the current chain head to FILE (after checking the "
-                    "chain and FILE's earlier anchors); keep FILE where aios.db cannot reach")
+                    "chain and FILE's earlier anchors); keep FILE where aios.db cannot reach. Signed "
+                    "(ML-DSA-65+Ed25519) when this home has an identity (`aios identity --init`)")
+    au.add_argument("--signer", metavar="PUB", help="with --verify --anchors: every anchor must be signed by "
+                    "this public identity (`aios identity --export PUB`)")
     c.add_argument("--embed-model", help="enable vector memory search with this embedding model "
                    "(OpenAI-compatible /embeddings, e.g. nomic-embed-text on Ollama)")
     c.add_argument("--embed-url", default="http://localhost:11434/v1",
@@ -5251,7 +5359,8 @@ def parser() -> argparse.ArgumentParser:
                          "or search words")
     k_.add_argument("--registry", help="registry folder or https:// URL (default: $AIOS_SKILL_REGISTRY, else the "
                                        "public registry); install puts skills in <home>/skills/<name>")
-    k_.add_argument("--key", help="sign: SSH private key (ed25519 recommended) to sign with")
+    k_.add_argument("--key", help="sign: SSH private key (ed25519 recommended) to sign with; leave it out to "
+                    "sign post-quantum (ML-DSA-65+Ed25519, SKILL.pqsig) with this home's `aios identity`")
     k_.add_argument("--signers", help="allowed-signers file (default: <home>/allowed_signers or $AIOS_SKILL_SIGNERS)")
     k_.add_argument("--require-signed", action="store_true",
                     help="trust: refuse unless signed by an allowed signer (also $AIOS_SKILLS_REQUIRE_SIGNED=1)")
@@ -5355,7 +5464,17 @@ def parser() -> argparse.ArgumentParser:
     sw.add_argument("--node-keys", metavar="FILE", help="--nodes: one token per machine (see `aios node-keys`) "
                     "instead of the shared $AIOS_NODE_TOKEN; the head knows which machine answered and "
                     "a revoked one is shut out")
+    sw.add_argument("--node-pq", choices=["auto", "require", "off"], default="auto",
+                    help="--nodes: seal node traffic with ML-KEM-768+X25519 (post-quantum) using this home's "
+                         "identity, made if missing (auto: when cryptography>=48 is installed; require: refuse "
+                         "unsealed nodes; off: TLS only)")
     add_model_flags(sw)
+    idp = sub.add_parser("identity", help="this home's post-quantum identity (ML-DSA-65+Ed25519 signing, "
+                         "ML-KEM-768+X25519 key exchange): signs audit anchors and seals node traffic")
+    idp.add_argument("--home", default=".", help="folder holding aios.db (the key goes in HOME/identity.key)")
+    idp.add_argument("--init", action="store_true", help="make the identity (never replaces an existing one)")
+    idp.add_argument("--classical", action="store_true", help="with --init: Ed25519/X25519 only (not recommended)")
+    idp.add_argument("--export", metavar="FILE", help="write the public half to FILE (give it to whoever verifies)")
     nk = sub.add_parser("node-keys", help="per-machine tokens for `aios swarm --nodes --node-keys FILE`")
     nk.add_argument("action", choices=["add", "revoke", "list"],
                     help="add: make (or replace) NAME's token and print it once; revoke: shut NAME out; list")
@@ -5365,6 +5484,11 @@ def parser() -> argparse.ArgumentParser:
     nd.add_argument("--head", required=True, metavar="URL", help="the head, e.g. https://head.example:8780 "
                     "(token from $AIOS_NODE_TOKEN; plain http only to this machine)")
     nd.add_argument("--policy", required=True, help="TOML policy: each task runs with its agent's permissions here")
+    nd.add_argument("--pq", choices=["auto", "require", "off"], default="auto",
+                    help="seal requests to the head's post-quantum key (ML-KEM-768+X25519; auto: when the head "
+                         "has one and cryptography>=48 is here; require: refuse a head without one)")
+    nd.add_argument("--head-pq-pin", metavar="FINGERPRINT", help="the head's key fingerprint (the head prints "
+                    "it): refuse any other key; implies --pq require")
     nd.add_argument("--name", default=None, help="this node's name in the head's status (default: host name)")
     nd.add_argument("--home", default=".", help="folder holding aios.db and workspace/ (default: current)")
     nd.add_argument("--timeout", type=float, default=SWARM_TIMEOUT, help=f"seconds per task (default {SWARM_TIMEOUT:g})")
@@ -5457,15 +5581,22 @@ def cli():
                     aios_node.NodeKeys(a.node_keys)
                 except (OSError, ValueError) as e:
                     ap.error(f"--node-keys: {e}")
-        elif a.node_cert or a.node_key or a.node_keys:
-            ap.error("--node-cert / --node-key / --node-keys go with --nodes")
+            if a.node_pq == "require":
+                import aios_pqc
+                if not aios_pqc.level():
+                    ap.error("--node-pq require: " + aios_pqc.describe())
+        elif a.node_cert or a.node_key or a.node_keys or a.node_pq != "auto":
+            ap.error("--node-cert / --node-key / --node-keys / --node-pq go with --nodes")
         try:
             raise SystemExit(asyncio.run(swarm_cmd(policy, a.tasks, a.agent, a.out, a.home, provider, budget,
                                                    a.reduce, a.reduce_task, approve_timeout(a, ap), a.a2a,
                                                    a.timeout, 1 if a.nodes else a.workers or auto_workers(), argv,
-                                                   a.nodes, a.node_cert, a.node_key, a.node_keys)))
+                                                   a.nodes, a.node_cert, a.node_key, a.node_keys,
+                                                   a.node_pq)))
         except OSError as e:  # the --nodes port is taken, or the certificate cannot be read
             ap.error(f"--nodes {a.nodes}: {e}")
+    if a.cmd == "identity":
+        raise SystemExit(identity_cmd(a.home, a.init, a.classical, a.export))
     if a.cmd == "node-keys":
         import aios_node
         if a.action == "list":
@@ -5507,11 +5638,14 @@ def cli():
             ap.error("--drain-wait cannot be negative")
         raise SystemExit(asyncio.run(node_cmd(a.head, os.environ.get("AIOS_NODE_TOKEN"), name, policy, a.home,
                                               provider, budget, a.parallel, a.timeout, a.once, a.head_ca,
-                                              approve_timeout(a, ap), a.a2a, a.move_below_mem, a.drain_wait)))
+                                              approve_timeout(a, ap), a.a2a, a.move_below_mem, a.drain_wait,
+                                              pq=a.pq, pq_pin=a.head_pq_pin)))
     if a.cmd == "audit":
         if a.anchors and not a.verify:
             ap.error("--anchors goes with --verify (to write an anchor, use --anchor FILE)")
-        raise SystemExit(audit_cmd(a.agent, a.n, a.home, a.verify, a.head, a.anchors, a.anchor))
+        if a.signer and not (a.verify and a.anchors):
+            ap.error("--signer goes with --verify --anchors FILE")
+        raise SystemExit(audit_cmd(a.agent, a.n, a.home, a.verify, a.head, a.anchors, a.anchor, a.signer))
     if a.cmd == "export":
         import aios_export
         if a.n < 1:
@@ -5632,10 +5766,14 @@ def cli():
                 policy = load_policy(a.policy)
             except (OSError, ValueError) as e:
                 ap.error(f"--policy {a.policy}: {e}")
+        if a.pq == "require":
+            import aios_pqc
+            if not aios_pqc.level():
+                ap.error("--pq require: " + aios_pqc.describe())
         try:
             return asyncio.run(a2a_serve(a.agent, policy, a.home, provider, budget, a.port, a.description,
                                          a.timeout, os.environ.get("AIOS_A2A_TOKEN"),
-                                         a.daily_max_tokens, a.daily_max_cost, a.push_to))
+                                         a.daily_max_tokens, a.daily_max_cost, a.push_to, pq=a.pq))
         except OSError as e:
             ap.error(f"cannot listen on 127.0.0.1:{a.port}: {e}")
     if a.cmd == "skills":

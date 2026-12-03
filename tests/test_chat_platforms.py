@@ -275,8 +275,12 @@ class LineTests(unittest.IsolatedAsyncioTestCase):
 
 class WebhookTests(unittest.TestCase):
     def test_server_checks_signature_before_delivering(self):
-        got, logs = [], []
-        srv = aios_line.make_server(0, "sec", got.append, logs.append)
+        got, logs, delivered = [], [], threading.Event()
+
+        def deliver(payload):  # runs after the 200 has gone out, so the test waits for it
+            got.append(payload)
+            delivered.set()
+        srv = aios_line.make_server(0, "sec", deliver, logs.append)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
@@ -295,6 +299,7 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(post(body, good, "/other"), 404)
             self.assertEqual(got, [])
             self.assertEqual(post(body, good), 200)
+            self.assertTrue(delivered.wait(5))
             self.assertEqual(got[0]["events"][0]["message"]["text"], "hi")
             self.assertTrue(any("X-Line-Signature" in x for x in logs))
         finally:

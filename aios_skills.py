@@ -26,6 +26,13 @@ itself is left out of the digest. `scan`/`trust` check it against an allowed-sig
 format git uses for SSH signing) and say who signed it. A signature tells you who published this
 exact content; it is not a review, so trusting still needs your confirmation.
 
+Post-quantum signatures (optional, needs cryptography>=48): `aios skills sign` without --key signs
+with the home's AIOS identity (`aios identity --init`) and writes SKILL.pqsig: ML-DSA-65 + Ed25519
+over the same statement, both of which must verify. Allowed post-quantum signers are `NAME
+FINGERPRINT` lines in <home>/allowed_pq_signers (or $AIOS_SKILL_PQ_SIGNERS); the fingerprint is
+what `aios identity` prints. SKILL.pqsig is also left out of the digest. If a skill carries both
+signatures, any invalid one makes the skill invalid.
+
 Registry (optional): a static folder or HTTPS site with index.json and one .tar.gz per published
 version. `publish` adds a skill to a registry folder; `search` and `install` read one. The index
 is not signed: it only helps you find a skill and catches corrupted downloads. Who published it is
@@ -52,6 +59,8 @@ MAX_TOTAL_BYTES = 5_000_000
 MAX_INSTRUCTIONS = 20_000
 MAX_DESCRIPTION = 1024  # the Agent Skills limit for SKILL.md; skill.toml keeps its 300
 SIG_FILE = "SKILL.sig"  # at the skill root; not part of the digest it signs
+PQ_SIG_FILE = "SKILL.pqsig"  # post-quantum (ML-DSA-65+Ed25519) signature, also outside the digest
+SIG_FILES = (SIG_FILE, PQ_SIG_FILE)
 SIG_NAMESPACE = "aios-skill"
 SIG_MAX = 16_384
 CODE_EXT = {".py", ".sh", ".bash", ".ps1", ".bat", ".cmd", ".js", ".ts", ".rb", ".pl", ".php"}
@@ -85,7 +94,7 @@ def _files(root: Path) -> list[Path]:
     out, total = [], 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         if Path(dirpath) == root:
-            filenames = [f for f in filenames if f != SIG_FILE]
+            filenames = [f for f in filenames if f not in SIG_FILES]
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
         for name in dirnames + filenames:
             if (Path(dirpath) / name).is_symlink():
@@ -350,9 +359,86 @@ def sign(path, key: str, keygen: str | None = None) -> Path:
     return out
 
 
-def verify(skill: Skill, signers, keygen: str | None = None) -> tuple[str, str]:
+def sign_pq(path, identity) -> Path:
+    """Write SKILL.pqsig for the skill at `path` with an aios_pqc.Identity. -> the signature file."""
+    import json
+    skill = load(path)
+    doc = {"aios_skill_pqsig": 1, "identity": identity.public(), "sig": identity.sign(statement(skill))}
+    out = skill.path / PQ_SIG_FILE
+    out.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    if load(path).sha256 != skill.sha256:
+        raise SkillError("internal error: SKILL.pqsig changed the digest")
+    return out
+
+
+def read_pq_signers(path) -> dict:
+    """allowed_pq_signers: `NAME FINGERPRINT` lines (# comments). -> {fingerprint: name}."""
+    out = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{32}", parts[1].lower()):
+            raise SkillError(f"{path}: expected `NAME FINGERPRINT` lines, not {line[:80]!r}")
+        out[parts[1].lower()] = parts[0]
+    return out
+
+
+def verify_pq(skill: Skill, pq_signers) -> tuple[str, str]:
+    """Check SKILL.pqsig. -> (state, detail) as verify()."""
+    import json
+    sig = skill.path / PQ_SIG_FILE
+    if sig.is_symlink():
+        return "invalid", "SKILL.pqsig must not be a symlink"
+    if not sig.is_file():
+        return "unsigned", "no SKILL.pqsig"
+    if sig.stat().st_size > SIG_MAX * 2:
+        return "invalid", "SKILL.pqsig is too large"
+    try:
+        import aios_pqc
+    except ImportError:  # pragma: no cover - shipped together
+        return "unavailable", "aios_pqc is missing"
+    if not aios_pqc.level():
+        return "unavailable", "post-quantum signature not checked: " + aios_pqc.describe()
+    try:
+        doc = json.loads(sig.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("aios_skill_pqsig") != 1:
+            raise ValueError
+        pub = aios_pqc.check_public(doc.get("identity"))
+    except (ValueError, aios_pqc.PQError):
+        return "invalid", "SKILL.pqsig is not a skill signature"
+    try:
+        aios_pqc.verify(pub, statement(skill), doc.get("sig"))
+    except aios_pqc.PQError as e:
+        if "ML-DSA" in str(e) and "cryptography" in str(e):
+            return "unavailable", str(e)
+        return "invalid", f"the post-quantum signature does not match this content ({e})"
+    pq_signers = Path(pq_signers) if pq_signers else None
+    if not pq_signers or not pq_signers.is_file():
+        return "unavailable", f"no allowed post-quantum signers file ({pq_signers}); signed by key {pub['fp']}"
+    try:
+        who = read_pq_signers(pq_signers).get(pub["fp"])
+    except (OSError, SkillError) as e:
+        return "unavailable", str(e)
+    if not who:
+        return "unknown-signer", f"signed by post-quantum key {pub['fp']}, which is not in your allowed signers"
+    return "valid", f"{who} (post-quantum, ML-DSA-65+Ed25519)"
+
+
+def verify(skill: Skill, signers, keygen: str | None = None, pq_signers=None) -> tuple[str, str]:
     """-> (state, detail). state: 'unsigned', 'valid' (detail: the signer), 'unknown-signer',
-    'invalid' or 'unavailable' (no ssh-keygen / no allowed-signers file)."""
+    'invalid' or 'unavailable' (no ssh-keygen / no allowed-signers file). Checks SKILL.sig (OpenSSH)
+    and SKILL.pqsig (post-quantum): any invalid one wins, then a valid one."""
+    results = [verify_pq(skill, pq_signers), _verify_ssh(skill, signers, keygen)]
+    for state in ("invalid", "valid", "unknown-signer", "unavailable"):
+        for st, detail in results:
+            if st == state:
+                return st, detail
+    return "unsigned", "no SKILL.sig or SKILL.pqsig"
+
+
+def _verify_ssh(skill: Skill, signers, keygen: str | None = None) -> tuple[str, str]:
     sig = skill.path / SIG_FILE
     if sig.is_symlink():
         return "invalid", "SKILL.sig must not be a symlink"
@@ -399,9 +485,10 @@ def pack(path) -> bytes:
     import tarfile
     skill = load(path)
     files = _files(skill.path)
-    sig = skill.path / SIG_FILE
-    if sig.is_file() and not sig.is_symlink():
-        files.append(sig)
+    for name in SIG_FILES:
+        sig = skill.path / name
+        if sig.is_file() and not sig.is_symlink():
+            files.append(sig)
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for p in sorted(files, key=lambda p: p.relative_to(skill.path).as_posix()):
@@ -566,7 +653,7 @@ def publish(path, registry_dir) -> dict:
     out.write_bytes(data)
     entry = {"name": skill.name, "version": skill.version, "description": skill.description,
              "sha256": skill.sha256, "archive": rel, "archive_sha256": hashlib.sha256(data).hexdigest(),
-             "signed": (skill.path / SIG_FILE).is_file()}
+             "signed": any((skill.path / f).is_file() for f in SIG_FILES)}
     _check_entry(entry)
     entries.append(entry)
     tmp = index.with_name(INDEX_FILE + ".tmp")

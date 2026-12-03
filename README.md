@@ -21,6 +21,7 @@ Agents need an operating-system-like layer: who may call which tool, what is rem
 - **Gemma 4 is the default local model** (`gemma4:e4b`, Apache 2.0); held 0/27 injections in the defended setting.
 - **Pinned model weights** (`--model-digest`): a local model whose digest changed is never called.
 - **Per-machine node tokens** (`aios node-keys`, `swarm --node-keys`): one token per worker, revoke one machine without touching the others.
+- **Post-quantum cryptography for agents** (`aios identity`, `pip install "aios-os[pqc]"`): each AIOS home gets a hybrid identity, ML-DSA-65 (FIPS 204) + Ed25519 for signatures and ML-KEM-768 (FIPS 203) + X25519 for key exchange. Audit anchors and skills are signed with it, and multi-machine swarms and A2A calls between AIOS agents seal every node request, answer and moving checkpoint to the receiver's key, so recorded traffic stays secret even if classical key exchange is broken later. See [Post-quantum cryptography](#post-quantum-cryptography).
 - **Hardening from the Oct-Nov 2026 agent-security incidents**: credentials are masked in the audit log, lessons and skills that loosen oversight are flagged for a person, and Windows path tricks (trailing dots, `:` streams, case) no longer slip past scope rules.
 
 ## What's new in 0.2.0
@@ -264,6 +265,29 @@ python aios.py audit --home ~/aios-data --verify --anchors /mnt/backup/aios-anch
 
 - `--audit-sink URL` POSTs every new audit entry, from any AIOS process on that `aios.db` (chat, `serve`, `a2a-serve`, jobs), as JSON batches: `{"source": "aios", "host": ..., "entries": [{"id", "ts", "agent", "tool", "args", "result", "status", "hash"}]}`. A background thread sends them, so a slow collector never delays a job. How far it got is kept in `aios.db`: while the collector is down entries wait, and they go out when it is back, after a restart too. Delivery is at least once (use `hash` to drop a repeated batch). HTTPS only, except to this machine; redirects count as failures; `AIOS_AUDIT_SINK_TOKEN` is sent as `Authorization: Bearer`. Values of argument keys that look like secrets (`password`, `token`, `api_key`, `authorization`, ...) are replaced by `[redacted]` before the entry is stored, so neither the local log nor this copy keeps the plaintext; results are still stored and sent as returned, so send them only to a collector you would trust with the log itself. `aios status` shows how far behind it is; after 15 minutes of failures the watchdog raises `audit-sink-failing`. With `--once` it sends what it can at the end of the pass.
 - `--anchor FILE` appends `{"ts", "id", "head"}` to FILE every `--anchor-every` seconds (default 3600) and when the daemon stops, if the log grew. Each line ties entry `id` to its hash: rewriting the log up to that entry, or cutting it back before it, fails `aios audit --verify --anchors FILE`, and the daemon raises `audit-tampered` the next time it anchors. A chain that does not verify is never anchored. Keep FILE on another disk, a mounted share or a machine the agent user cannot write; a file next to `aios.db` only helps against mistakes.
+- When the home has an identity (`aios identity --init`), every anchor also carries a post-quantum hybrid signature (`"sig"`: ML-DSA-65 + Ed25519). `aios audit --verify --anchors FILE --signer me.pub` then requires every anchor to be signed by that key, so someone who can write both `aios.db` and the anchor file still cannot forge a matching anchor without the private key. Without `--signer`, anchors that carry a signature are checked against the home's own key.
+
+## Post-quantum cryptography
+
+AIOS agents use post-quantum cryptography where they sign or exchange keys, always as a **hybrid** with the classical algorithm, so it is at least as strong as before even if a flaw is found in the young post-quantum schemes:
+
+| Use | Algorithms | Standard |
+|---|---|---|
+| Signatures (audit anchors) | ML-DSA-65 **and** Ed25519, both must verify | FIPS 204 |
+| Signatures (skills, `SKILL.pqsig`) | ML-DSA-65 **and** Ed25519 | FIPS 204 |
+| Key exchange (node traffic, A2A between AIOS agents) | ML-KEM-768 **and** X25519, combined with HKDF-SHA256 into a ChaCha20-Poly1305 key | FIPS 203 |
+
+```bash
+pip install "aios-os[pqc]"                  # cryptography>=48 (free, open source)
+aios identity --init --home ~/aios-data     # HOME/identity.key, owner-only; never replaced
+aios identity --home ~/aios-data --export me.pub   # the public half, for whoever verifies
+aios doctor                                 # shows "post-quantum" and the identity
+```
+
+- **Multi-machine swarms**: `aios swarm --nodes` uses (and if needed makes) the home's identity and publishes its public key at `GET /node/pq`. `aios node` seals every request to it, with the token inside the envelope rather than in a header, and the head seals every answer, bound to the request path. Tasks, answers and the checkpoints of agents that move between nodes are therefore protected against "harvest now, decrypt later", even though Python's TLS is still classical. The head prints `--head-pq-pin FINGERPRINT` for the node command line: a node with a pin refuses any other key. `--node-pq require` on the head refuses unsealed nodes, `--pq require` on a node refuses a head without a key, and `off` on either side goes back to TLS only.
+- **Fallback**: with no `cryptography` package AIOS runs as before (TLS and hash chains only). With a `cryptography` older than 48 (no ML-KEM/ML-DSA) identities are Ed25519/X25519 only and `aios doctor` says so. A hybrid key never accepts a classical-only signature.
+- **Skills**: `aios skills sign FOLDER` without `--key` signs with the home's identity and writes `SKILL.pqsig` (with `--key` it still makes the OpenSSH `SKILL.sig`). Users allow a publisher by adding `NAME FINGERPRINT` to `<home>/allowed_pq_signers` (or `$AIOS_SKILL_PQ_SIGNERS`); `scan`, `trust`, `install` and `--require-signed` accept either signature, and any invalid one makes the skill invalid. Registry archives carry `SKILL.pqsig` too.
+- **A2A**: `aios a2a-serve` lists the home's public key in its agent card as the extension `urn:aios:a2a:pq-seal:v1`. An AIOS caller (`--a2a NAME=URL`) then seals every JSON-RPC request with ML-KEM-768+X25519, with the token inside the envelope, and the server seals each answer and streamed event. Other A2A clients keep working unless the server runs with `--pq require`. Pin an agent's key with `AIOS_A2A_PQ_PIN_<NAME>=FINGERPRINT`. `AIOS_A2A_PQ=require` refuses agents without a key, and `off` turns sealing off.
 
 ## Looking after memory
 

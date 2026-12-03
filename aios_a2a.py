@@ -35,6 +35,12 @@ Security model
   needs approval like MCP tools (it sends data off the machine), and its answer is tagged untrusted.
   The tool reports the conversation id so the model can continue a multi-turn exchange.
   A token is never sent over plain http to a host other than this machine.
+- Post-quantum sealing (AIOS to AIOS, needs cryptography>=48): a server given an identity (aios_pqc;
+  `a2a-serve` uses the home's) lists its public key in the card as the extension PQ_EXTENSION. An
+  AIOS caller then seals every JSON-RPC request (token inside, not in a header) with ML-KEM-768+X25519
+  and the server seals the answer, and each streamed event, with the same key. Other A2A clients
+  are not affected unless the server requires sealing. Pin a server's key with
+  $AIOS_A2A_PQ_PIN_<NAME>; $AIOS_A2A_PQ=require refuses agents without a key, off disables sealing.
 """
 import asyncio
 import collections
@@ -58,6 +64,10 @@ CARD_PATHS = ("/.well-known/agent-card.json", "/.well-known/agent.json")  # 0.3 
 BODY_MAX = 64 * 1024  # bytes of one JSON-RPC request
 REPLY_MAX = 1024 * 1024  # bytes read from a remote agent
 TEXT_MAX = 20_000  # chars kept from a remote agent's answer
+PQ_EXTENSION = "urn:aios:a2a:pq-seal:v1"  # card extension: params.identity = the server's aios_pqc public key
+SEALED_TYPE = "application/aios-pq+json"
+SEALED_BODY_MAX = BODY_MAX * 4 // 3 + 16 * 1024
+SEALED_REPLY_MAX = REPLY_MAX * 4 // 3 + 16 * 1024
 TASKS_KEPT = 100  # finished tasks kept for tasks/get
 TASKS_ACTIVE = 8  # unfinished tasks at once (they run one at a time; the rest wait)
 CONTEXTS_KEPT = 20  # conversations remembered at once (oldest dropped first)
@@ -131,7 +141,11 @@ class Server:
     a coroutine on `loop` that returns the answer. Requests are handled one at a time."""
 
     def __init__(self, name: str, description: str, token: str, run, make_agent, loop, port: int = 8770,
-                 timeout: float = 300, push_to=()):
+                 timeout: float = 300, push_to=(), pq=None, pq_require: bool = False):
+        """pq: an aios_pqc.Identity: AIOS callers seal requests to it; pq_require: refuse unsealed ones."""
+        if pq_require and pq is None:
+            raise ValueError("requiring sealed requests needs an identity (pip install 'cryptography>=48')")
+        self.pq, self.pq_require = pq, pq_require
         self.name, self.description, self.token = name, description, token
         self.push_to = list(push_to)  # URL glob patterns push notifications may go to; none = no push
         self.run_fn, self.make_agent, self.loop, self.timeout = run, make_agent, loop, timeout
@@ -148,7 +162,12 @@ class Server:
             "url": f"http://127.0.0.1:{self.port}/", "preferredTransport": "JSONRPC", "version": "1",
             "supportedInterfaces": [{"url": f"http://127.0.0.1:{self.port}/", "protocolBinding": "JSONRPC",
                                      "protocolVersion": v} for v in ("1.0", "0.3")],
-            "capabilities": {"streaming": True, "pushNotifications": bool(self.push_to)},
+            "capabilities": {"streaming": True, "pushNotifications": bool(self.push_to),
+                             **({"extensions": [{
+                                 "uri": PQ_EXTENSION, "required": self.pq_require,
+                                 "description": "AIOS post-quantum sealing: ML-KEM-768+X25519 key exchange, "
+                                                "ChaCha20-Poly1305; requests carry the token inside",
+                                 "params": {"identity": self.pq.public()}}]} if self.pq is not None else {})},
             "defaultInputModes": ["text/plain"], "defaultOutputModes": ["text/plain"],
             "skills": [{"id": self.name, "name": self.name, "description": self.description, "tags": ["aios"]}],
             "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
@@ -496,10 +515,17 @@ class Server:
             def log_message(self, *a):
                 pass
 
+            pq_key = None  # set while answering a sealed request: the answer is sealed with it
+
             def reply(self, code: int, body: dict, extra=()):
                 data = json.dumps(body, ensure_ascii=False).encode()
+                ctype = "application/json"
+                if self.pq_key is not None and code == 200:
+                    import aios_pqc
+                    data = json.dumps(aios_pqc.seal_reply(self.pq_key, data, b"/")).encode()
+                    ctype = SEALED_TYPE
                 self.send_response(code)
-                for k, v in (("Content-Type", "application/json"), ("Content-Length", str(len(data))), *extra):
+                for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), *extra):
                     self.send_header(k, v)
                 self.end_headers()
                 if self.command != "HEAD":
@@ -516,7 +542,8 @@ class Server:
                 except ValueError:
                     self.close_connection = True
                     return self.reply(411, {"error": "Content-Length required"})
-                if not 0 < n <= BODY_MAX:
+                sealed = self.headers.get("Content-Type", "").startswith(SEALED_TYPE)
+                if not 0 < n <= (SEALED_BODY_MAX if sealed else BODY_MAX):
                     self.close_connection = True
                     drain_body(self.rfile, n, self.connection)
                     return self.reply(413, {"error": f"body must be 1..{BODY_MAX} bytes"})
@@ -525,9 +552,26 @@ class Server:
                 body = self.rfile.read(n)
                 if urllib.parse.urlsplit(self.path).path != "/":
                     return self.reply(404, {"error": "not found"})
-                auth = self.headers.get("Authorization", "")
+                auth, key = self.headers.get("Authorization", ""), None
+                if sealed:
+                    if srv.pq is None:
+                        return self.reply(400, {"error": "this agent has no post-quantum key"})
+                    import aios_pqc
+                    try:
+                        inner, key = aios_pqc.open_sealed(srv.pq, json.loads(body), b"/")
+                        inner = json.loads(inner)
+                        if not isinstance(inner, dict):
+                            raise ValueError
+                    except (ValueError, aios_pqc.PQError):
+                        return self.reply(400, {"error": "bad sealed request"})
+                    auth, body = str(inner.get("auth", "")), json.dumps(inner.get("body")).encode()
+                    if len(body) > BODY_MAX:
+                        return self.reply(413, {"error": f"body must be 1..{BODY_MAX} bytes"})
+                elif srv.pq_require:
+                    return self.reply(403, {"error": "this agent only takes sealed (post-quantum) requests"})
                 if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode(), srv.token.encode())):
                     return self.reply(401, {"error": "bearer token required"}, (("WWW-Authenticate", "Bearer"),))
+                self.pq_key = key  # only an authenticated caller gets a sealed answer
                 try:
                     req = json.loads(body)
                 except ValueError:
@@ -545,7 +589,11 @@ class Server:
                     streaming.append(True)
 
                     def emit(body):
-                        self.wfile.write(b"data: " + json.dumps(body, ensure_ascii=False).encode() + b"\n\n")
+                        data = json.dumps(body, ensure_ascii=False).encode()
+                        if self.pq_key is not None:  # each event sealed on its own
+                            import aios_pqc
+                            data = json.dumps(aios_pqc.seal_reply(self.pq_key, data, b"/")).encode()
+                        self.wfile.write(b"data: " + data + b"\n\n")
                         self.wfile.flush()
                     return emit
 
@@ -572,6 +620,10 @@ class Server:
         self.httpd.server_close()
 
 
+class PQRefused(RuntimeError):
+    """The agent's post-quantum key is missing, unusable or not the pinned one."""
+
+
 class RpcError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
@@ -591,7 +643,14 @@ def _is_loopback(host: str | None) -> bool:
 class Client:
     """A remote A2A agent. Blocking calls (use from a thread)."""
 
-    def __init__(self, url: str, token: str | None = None, timeout: float = 300):
+    def __init__(self, url: str, token: str | None = None, timeout: float = 300, pq: str = "auto",
+                 pq_pin: str | None = None):
+        """pq: 'auto' (seal when the card offers a key and cryptography is here), 'require' or 'off';
+        pq_pin: the agent's key fingerprint (implies require)."""
+        if pq not in ("auto", "require", "off"):
+            raise ValueError("pq must be auto, require or off")
+        self.pq = "require" if pq_pin else pq
+        self.pq_pin, self.peer_pub = (pq_pin or "").lower() or None, None
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"A2A url must be http(s)://host[:port]/..., not {url!r}")
@@ -601,10 +660,16 @@ class Client:
         self.base = f"{u.scheme}://{u.netloc}"
         self.v1 = False  # set by card(): speak 1.0 when the agent offers it
 
-    def _open(self, req) -> dict:
+    def _open(self, req, key: bytes | None = None) -> dict:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                data = r.read(REPLY_MAX + 1)
+                data = r.read((SEALED_REPLY_MAX if key else REPLY_MAX) + 1)
+                if key is not None:
+                    import aios_pqc
+                    try:
+                        data = aios_pqc.open_reply(key, json.loads(data), b"/")
+                    except (ValueError, aios_pqc.PQError) as e:
+                        raise RuntimeError(f"A2A agent's sealed answer does not check out: {e}") from None
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"A2A agent answered HTTP {e.code}") from None
         except (urllib.error.URLError, OSError) as e:
@@ -625,18 +690,54 @@ class Client:
                     ifaces = card.get("supportedInterfaces") if isinstance(card.get("supportedInterfaces"), list) else []
                     self.v1 = any(isinstance(i, dict) and str(i.get("protocolVersion", "")).startswith("1")
                                   and i.get("protocolBinding", "JSONRPC") == "JSONRPC" for i in ifaces)
+                    self._pq_from_card(card)
                     return card  # its URLs are ignored: we post to the URL we were given (our token goes there)
+            except PQRefused:
+                raise
             except RuntimeError as e:
                 last = e
         raise RuntimeError(f"no A2A agent card at {self.base} ({last or 'not a card'})")
 
+    def _pq_from_card(self, card: dict) -> None:
+        """Pick up the agent's post-quantum key from its card (PQ_EXTENSION), as self.pq says."""
+        self.peer_pub = None
+        if self.pq == "off":
+            return
+        import aios_pqc
+        exts = (card.get("capabilities") or {}).get("extensions") if isinstance(card.get("capabilities"), dict) else None
+        ident = next((e.get("params", {}).get("identity") for e in exts or []
+                      if isinstance(e, dict) and e.get("uri") == PQ_EXTENSION and isinstance(e.get("params"), dict)), None)
+        if ident is None:
+            if self.pq == "require":
+                raise PQRefused("the A2A agent offers no post-quantum key (required here)")
+            return
+        if not aios_pqc.level() or (ident.get("alg") == aios_pqc.ALG_HYBRID and aios_pqc.level() != "hybrid"):
+            if self.pq == "require":
+                raise PQRefused("cannot seal to the A2A agent: " + aios_pqc.describe())
+            return  # auto without the package: plain, as before
+        try:
+            pub = aios_pqc.check_public(ident)
+        except aios_pqc.PQError as e:
+            raise PQRefused(f"the A2A agent's post-quantum key is unusable: {e}") from None
+        if self.pq_pin and pub["fp"] != self.pq_pin:
+            raise PQRefused(f"the A2A agent's post-quantum key {pub['fp']} is not the pinned {self.pq_pin}")
+        self.peer_pub = pub
+
     def _rpc(self, method: str, params: dict) -> dict:
-        body = json.dumps({"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method, "params": params}).encode()
+        rpc = {"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": method, "params": params}
+        body, key = json.dumps(rpc).encode(), None
         headers = {"Content-Type": "application/json", "Accept": "application/json",
                    "A2A-Version": "1.0" if self.v1 else "0.3"}
-        if self.token:
+        if self.peer_pub is None and self.pq == "require":
+            self.card()  # raises unless the agent has a (pinned) key
+        if self.peer_pub is not None:
+            import aios_pqc
+            inner = {"auth": f"Bearer {self.token}" if self.token else "", "body": rpc}
+            env, key = aios_pqc.seal(self.peer_pub, json.dumps(inner).encode(), b"/")
+            body, headers["Content-Type"] = json.dumps(env).encode(), SEALED_TYPE
+        elif self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        out = self._open(urllib.request.Request(self.url, data=body, headers=headers, method="POST"))
+        out = self._open(urllib.request.Request(self.url, data=body, headers=headers, method="POST"), key)
         if not isinstance(out, dict):
             raise RuntimeError("A2A agent sent a malformed answer")
         if "error" in out:
