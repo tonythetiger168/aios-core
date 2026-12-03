@@ -9,6 +9,11 @@
   request (token inside), answer and moving checkpoint to the head's key (`GET /node/pq`,
   `aios node --head-pq-pin`, `--node-pq` / `--pq auto|require|off`). Classical-only with an older
   `cryptography`; unchanged without it. `aios doctor` reports both.
+- **Post-quantum skill signatures and A2A**: `aios skills sign` without `--key` writes `SKILL.pqsig`
+  (ML-DSA-65 + Ed25519 with the home's identity), checked against `allowed_pq_signers`
+  (`NAME FINGERPRINT`) by scan / trust / install / `--require-signed`. `aios a2a-serve` offers its key
+  as the card extension `urn:aios:a2a:pq-seal:v1`; AIOS callers seal requests, answers and streamed
+  events with ML-KEM-768 + X25519 (`AIOS_A2A_PQ_PIN_<NAME>`, `AIOS_A2A_PQ`, `a2a-serve --pq`).
 - **WebAssembly sandbox** (`--sandbox wasm`, `pip install "aios-os[wasm]"`): `run_python` in CPython
   compiled to WASI under wasmtime, on any OS: no network, the workspace read-only, a throwaway
   `/tmp`, fuel and memory budgets plus a timeout. The interpreter is pinned by SHA-256; asking for

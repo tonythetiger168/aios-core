@@ -14,8 +14,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import asyncio  # noqa: E402
+
 import aios  # noqa: E402
+import aios_a2a  # noqa: E402
 import aios_auditout as ao  # noqa: E402
+import aios_skills as sk  # noqa: E402
 import aios_node  # noqa: E402
 import aios_pqc as pq  # noqa: E402
 
@@ -259,6 +263,159 @@ class SealedNodeTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(bad, timeout=10)
         self.assertEqual(cm.exception.code, 400)
+
+
+def make_skill(root: Path, name="pq-skill") -> Path:
+    d = root / name
+    d.mkdir()
+    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: test skill\n---\nBe helpful.\n")
+    (d / "skill.toml").write_text(f'name = "{name}"\nversion = "1.0.0"\n')
+    return d
+
+
+@need_crypto
+class SkillSignatureTests(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.ident = pq.Identity.generate()
+        self.allowed = self.dir / "allowed_pq_signers"
+        self.allowed.write_text(f"# who may publish\nalice {self.ident.fp}\n")
+        self.nossh = self.dir / "no-ssh-signers"
+
+    def test_sign_and_verify(self):
+        d = make_skill(self.dir)
+        before = sk.load(d).sha256
+        out = sk.sign_pq(d, self.ident)
+        self.assertEqual(out.name, sk.PQ_SIG_FILE)
+        skill = sk.load(d)
+        self.assertEqual(skill.sha256, before)  # SKILL.pqsig is not part of what it signs
+        st, who = sk.verify(skill, self.nossh, pq_signers=self.allowed)
+        self.assertEqual(st, "valid")
+        self.assertIn("alice", who)
+        self.assertIn("post-quantum", who)
+
+    def test_changes_unknown_signers_and_forgery(self):
+        d = make_skill(self.dir)
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.allowed)[0], "unsigned")
+        sk.sign_pq(d, pq.Identity.generate())  # mallory
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.allowed)[0], "unknown-signer")
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.dir / "none")[0], "unavailable")
+        sk.sign_pq(d, self.ident)
+        (d / "notes.txt").write_text("added later")
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.allowed)[0], "invalid")
+        # mallory puts alice's public key next to his own signature
+        (d / "notes.txt").unlink()
+        doc = json.loads((d / sk.PQ_SIG_FILE).read_text())
+        doc["sig"] = pq.Identity.generate().sign(sk.statement(sk.load(d)))
+        doc["sig"]["fp"] = self.ident.fp
+        (d / sk.PQ_SIG_FILE).write_text(json.dumps(doc))
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.allowed)[0], "invalid")
+        (d / sk.PQ_SIG_FILE).write_text("not json")
+        self.assertEqual(sk.verify(sk.load(d), self.nossh, pq_signers=self.allowed)[0], "invalid")
+
+    def test_published_archive_carries_the_signature(self):
+        d = make_skill(self.dir)
+        sk.sign_pq(d, self.ident)
+        e = sk.publish(d, str(self.dir / "registry"))
+        self.assertTrue(e["signed"])
+        dest = self.dir / "unpacked"
+        sk.unpack(sk.pack(d), dest)
+        self.assertEqual(sk.verify(sk.load(dest), self.nossh, pq_signers=self.allowed)[0], "valid")
+
+    def test_cli_signs_with_the_home_identity_and_requires_it(self):
+        home = self.dir / "home"
+        home.mkdir()
+        d = make_skill(self.dir)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(aios.skills_cmd("sign", str(d), str(home)), 2)  # no identity yet
+            ident = pq.home_identity(home, create=True)
+            self.assertEqual(aios.skills_cmd("sign", str(d), str(home)), 0)
+        self.assertIn(ident.fp, out.getvalue())
+        (home / "allowed_pq_signers").write_text(f"me {ident.fp}\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = aios.skills_cmd("trust", str(d), str(home), yes=True, signers=str(self.nossh),
+                                   require_signed=True)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("signed by me (post-quantum", out.getvalue())
+
+
+@need_crypto
+class SealedA2ATests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.ident = pq.Identity.generate()
+        self.seen = []
+
+        async def run(agent, t):
+            self.seen.append(t)
+            return f"answer to {t}"
+        self.run_fn = run
+
+    async def serve(self, **kw):
+        srv = aios_a2a.Server("helper", "Helps.", TOKEN, self.run_fn, lambda: "a", asyncio.get_running_loop(),
+                              port=0, **kw).start()
+
+        async def close():
+            await asyncio.to_thread(srv.close)
+        self.addAsyncCleanup(close)
+        return srv
+
+    async def ask(self, srv, **kw):
+        c = aios_a2a.Client(f"http://127.0.0.1:{srv.port}/", TOKEN, timeout=10, **kw)
+        await asyncio.to_thread(c.card)
+        return c, await asyncio.to_thread(c.ask, "secret question")
+
+    async def test_sealed_round_trip_with_pin(self):
+        srv = await self.serve(pq=self.ident)
+        card = srv.card()
+        ext = card["capabilities"]["extensions"][0]
+        self.assertEqual((ext["uri"], ext["params"]["identity"]["fp"]), (aios_a2a.PQ_EXTENSION, self.ident.fp))
+        c, r = await self.ask(srv, pq_pin=self.ident.fp)
+        self.assertEqual(c.peer_pub["fp"], self.ident.fp)
+        self.assertEqual(r["answer"], "answer to secret question")
+        with self.assertRaises(aios_a2a.PQRefused):
+            await self.ask(srv, pq_pin="0" * 32)
+
+    async def test_wire_is_sealed_and_streams_too(self):
+        srv = await self.serve(pq=self.ident)
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "message/stream", "params": {"message": {
+            "kind": "message", "role": "user", "messageId": "m1", "parts": [{"kind": "text", "text": "secret q"}]}}}
+        env, key = pq.seal(self.ident.public(), json.dumps({"auth": f"Bearer {TOKEN}", "body": rpc}).encode(), b"/")
+
+        def post():
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.port}/", data=json.dumps(env).encode(),
+                                         method="POST", headers={"Content-Type": aios_a2a.SEALED_TYPE})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.read()
+        raw = await asyncio.to_thread(post)
+        self.assertNotIn(b"secret q", raw)
+        events = [json.loads(pq.open_reply(key, json.loads(chunk.removeprefix(b"data: ")), b"/"))
+                  for chunk in raw.split(b"\n\n") if chunk.strip()]
+        self.assertTrue(any("answer to secret q" in json.dumps(e) for e in events))
+        self.assertEqual(self.seen, ["secret q"])
+
+    async def test_wrong_token_inside_the_envelope(self):
+        srv = await self.serve(pq=self.ident)
+        c = aios_a2a.Client(f"http://127.0.0.1:{srv.port}/", "wrong-token", timeout=10)
+        await asyncio.to_thread(c.card)
+        with self.assertRaises(RuntimeError) as cm:
+            await asyncio.to_thread(c.ask, "x")
+        self.assertIn("401", str(cm.exception))
+
+    async def test_require_on_either_side(self):
+        srv = await self.serve(pq=self.ident, pq_require=True)
+        self.assertTrue(srv.card()["capabilities"]["extensions"][0]["required"])
+        c = aios_a2a.Client(f"http://127.0.0.1:{srv.port}/", TOKEN, timeout=10, pq="off")
+        await asyncio.to_thread(c.card)
+        with self.assertRaises(RuntimeError) as cm:
+            await asyncio.to_thread(c.ask, "x")
+        self.assertIn("403", str(cm.exception))
+        plain = await self.serve()
+        self.assertNotIn("extensions", plain.card()["capabilities"])
+        self.assertEqual((await self.ask(plain))[1]["answer"], "answer to secret question")  # auto: plain
+        with self.assertRaises(aios_a2a.PQRefused):
+            await self.ask(plain, pq="require")
 
 
 class WithoutCryptoTests(unittest.TestCase):

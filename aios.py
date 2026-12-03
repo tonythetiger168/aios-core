@@ -3201,8 +3201,12 @@ async def install_a2a_tools(k: Kernel, specs: list[str]) -> list[str]:
         name, _, url = spec.partition("=")
         if not (re.fullmatch(aios_a2a.NAME_RE, name) and url):
             raise ValueError(f"--a2a expects NAME=URL (NAME: letters, digits, - or _), not {spec!r}")
-        token = os.environ.get("AIOS_A2A_TOKEN_" + name.upper().replace("-", "_"))
-        client = aios_a2a.Client(url, token)
+        env = name.upper().replace("-", "_")
+        token = os.environ.get("AIOS_A2A_TOKEN_" + env)
+        pq = os.environ.get("AIOS_A2A_PQ", "auto").lower()
+        if pq not in ("auto", "require", "off"):
+            raise ValueError("$AIOS_A2A_PQ must be auto, require or off")
+        client = aios_a2a.Client(url, token, pq=pq, pq_pin=os.environ.get("AIOS_A2A_PQ_PIN_" + env))
         card = await asyncio.to_thread(client.card)
         about = " ".join(str(card.get("description") or "").split())[:300]
 
@@ -3233,9 +3237,11 @@ async def install_a2a_tools(k: Kernel, specs: list[str]) -> list[str]:
 
 async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=None, budget: Budget | None = None,
                     port: int = 8770, description: str = "", timeout: float = 300, token: str | None = None,
-                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=()):
+                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=(), pq: str = "auto"):
     """Serve one policy agent over A2A on 127.0.0.1 (see aios_a2a). Each request is a fresh, tainted
-    run with that agent's permissions; nobody can approve risky calls."""
+    run with that agent's permissions; nobody can approve risky calls. pq: auto / require / off:
+    offer post-quantum sealing with the home's identity (made if missing)."""
+    import aios_pqc
     import secrets
     global WORKSPACE
     base = Path(home).resolve()
@@ -3246,8 +3252,14 @@ async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=No
     install_agent_tools(k, policy)
     shown = token is None
     token = token or secrets.token_urlsafe(32)
+    ident = aios_pqc.home_identity(base, create=True) if pq != "off" else None
     srv = make_a2a_server(k, agent_name, policy, budget, token, port, description, timeout, daily_tokens, daily_cost,
-                          push_to)
+                          push_to, pq=ident, pq_require=pq == "require")
+    if ident:
+        print(f"[aios] AIOS callers seal requests post-quantum ({'ML-KEM-768+X25519' if ident.hybrid else 'X25519'}); "
+              f"key {ident.fp} (callers pin it with AIOS_A2A_PQ_PIN_<NAME>={ident.fp})", file=sys.stderr)
+    elif pq != "off":
+        print(f"[aios] no post-quantum sealing: {aios_pqc.describe()}", file=sys.stderr)
     print(f"[aios] A2A agent '{agent_name}' at http://127.0.0.1:{srv.port}/ (data in {base})"
           + (f"\n  token (callers send 'Authorization: Bearer <token>'): {token}" if shown else
              "\n  token from $AIOS_A2A_TOKEN") + "\n  Ctrl+C to stop.", file=sys.stderr)
@@ -3263,7 +3275,8 @@ async def a2a_serve(agent_name: str, policy: dict | None, home: str, provider=No
 
 def make_a2a_server(k: Kernel, agent_name: str, policy: dict | None, budget: Budget | None, token: str,
                     port: int = 8770, description: str = "", timeout: float = 300,
-                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=()):
+                    daily_tokens: int | None = None, daily_cost: float | None = None, push_to=(),
+                    pq=None, pq_require: bool = False):
     """Start the A2A server for one policy agent on the running loop (see a2a_serve). daily_tokens /
     daily_cost: what all requests together may use in any 24 hours (callers are strangers). push_to:
     URL patterns push notifications may be sent to (none: push is off)."""
@@ -3288,7 +3301,7 @@ def make_a2a_server(k: Kernel, agent_name: str, policy: dict | None, budget: Bud
         return await k._run(agent, text, b)
 
     return aios_a2a.Server(agent_name, description or f"The AIOS agent '{agent_name}'.", token, run, make_agent,
-                           asyncio.get_running_loop(), port, timeout, push_to).start()
+                           asyncio.get_running_loop(), port, timeout, push_to, pq=pq, pq_require=pq_require).start()
 
 
 def make_bot_answerer(k: Kernel, agent_name: str, policy: dict | None, budget: Budget | None,
@@ -4569,6 +4582,7 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
                registry: str | None = None, _use: str | None = None) -> int:
     import aios_skills as sk
     signers = signers or os.environ.get("AIOS_SKILL_SIGNERS") or str(Path(home).resolve() / "allowed_signers")
+    pq_signers = os.environ.get("AIOS_SKILL_PQ_SIGNERS") or str(Path(home).resolve() / "allowed_pq_signers")
     require_signed = require_signed or os.environ.get("AIOS_SKILLS_REQUIRE_SIGNED") == "1"
     registry = registry or os.environ.get("AIOS_SKILL_REGISTRY") or sk.PUBLIC_REGISTRY
 
@@ -4656,17 +4670,29 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
         os.replace(tmp, dest)
         return 0
     if action == "sign":
-        if not key:
-            print("usage: aios skills sign <folder> --key <ssh private key>")
-            return 2
+        import aios_pqc
         try:
-            out = sk.sign(target, key)
-        except sk.SkillError as e:
+            ident = None
+            if not key:  # post-quantum: the home's identity (aios identity --init)
+                ident = aios_pqc.home_identity(Path(home).resolve())
+                if ident is None:
+                    print("usage: aios skills sign <folder> [--key <ssh private key>]: without --key the "
+                          "skill is signed with this home's post-quantum identity, and there is none yet "
+                          f"(aios identity --init; {aios_pqc.describe()})")
+                    return 2
+            elif key.endswith(aios_pqc.IDENTITY_FILE):  # an AIOS identity file instead of an SSH key
+                ident = aios_pqc.Identity.load(key)
+            out = sk.sign_pq(target, ident) if ident else sk.sign(target, key)
+        except (sk.SkillError, aios_pqc.PQError, OSError) as e:
             print(f"cannot sign: {e}")
             return 1
         skill = sk.load(target)
-        print(f"signed {sk.label(skill.name, skill.version)} ({skill.sha256[:12]}) -> {out}\n"
-              "Publish your public key so users can add it to their allowed_signers file.")
+        print(f"signed {sk.label(skill.name, skill.version)} ({skill.sha256[:12]}) -> {out}")
+        if ident:
+            print(f"post-quantum ({'ML-DSA-65+Ed25519' if ident.hybrid else 'Ed25519 only'}), key {ident.fp}.\n"
+                  f"Users add `YOURNAME {ident.fp}` to their allowed_pq_signers file.")
+        else:
+            print("Publish your public key so users can add it to their allowed_signers file.")
         return 0
 
     findings = sk.scan(target)
@@ -4676,10 +4702,10 @@ def skills_cmd(action: str, target: str | None, home: str, force: bool = False, 
         print(f"invalid skill: {e}")
         return 1
     print(f"{sk.label(skill.name, skill.version)}  sha256 {skill.sha256}")
-    sig_state, sig_detail = sk.verify(skill, signers)
+    sig_state, sig_detail = sk.verify(skill, signers, pq_signers=pq_signers)
     print({"valid": f"  signature: valid, signed by {sig_detail}",
            "unsigned": "  signature: none (unsigned skill)",
-           "unknown-signer": f"  signature: {sig_detail} ({signers})",
+           "unknown-signer": f"  signature: {sig_detail} ({signers}, {pq_signers})",
            "invalid": f"  signature: INVALID: {sig_detail}",
            "unavailable": f"  signature: present but not checked: {sig_detail}"}[sig_state])
     for f in findings:
@@ -5257,6 +5283,10 @@ def parser() -> argparse.ArgumentParser:
     aa.add_argument("--push-to", action="append", default=[], metavar="URL_PATTERN",
                     help="allow push notifications to URLs matching this glob, e.g. 'https://hooks.example.com/a2a/*' "
                          "(repeatable; without it push is off)")
+    aa.add_argument("--pq", choices=["auto", "require", "off"], default="auto",
+                    help="post-quantum sealing for AIOS callers (ML-KEM-768+X25519) with this home's identity, "
+                         "made if missing (auto: offered when cryptography>=48 is installed; require: refuse "
+                         "unsealed requests, so only AIOS callers get in; off)")
     add_daily_flags(aa, "all requests together", "later requests fail")
     add_model_flags(aa)
     co = sub.add_parser("console", help="local web console: audit log, jobs, memory, skills; read-only unless --approve")
@@ -5329,7 +5359,8 @@ def parser() -> argparse.ArgumentParser:
                          "or search words")
     k_.add_argument("--registry", help="registry folder or https:// URL (default: $AIOS_SKILL_REGISTRY, else the "
                                        "public registry); install puts skills in <home>/skills/<name>")
-    k_.add_argument("--key", help="sign: SSH private key (ed25519 recommended) to sign with")
+    k_.add_argument("--key", help="sign: SSH private key (ed25519 recommended) to sign with; leave it out to "
+                    "sign post-quantum (ML-DSA-65+Ed25519, SKILL.pqsig) with this home's `aios identity`")
     k_.add_argument("--signers", help="allowed-signers file (default: <home>/allowed_signers or $AIOS_SKILL_SIGNERS)")
     k_.add_argument("--require-signed", action="store_true",
                     help="trust: refuse unless signed by an allowed signer (also $AIOS_SKILLS_REQUIRE_SIGNED=1)")
@@ -5735,10 +5766,14 @@ def cli():
                 policy = load_policy(a.policy)
             except (OSError, ValueError) as e:
                 ap.error(f"--policy {a.policy}: {e}")
+        if a.pq == "require":
+            import aios_pqc
+            if not aios_pqc.level():
+                ap.error("--pq require: " + aios_pqc.describe())
         try:
             return asyncio.run(a2a_serve(a.agent, policy, a.home, provider, budget, a.port, a.description,
                                          a.timeout, os.environ.get("AIOS_A2A_TOKEN"),
-                                         a.daily_max_tokens, a.daily_max_cost, a.push_to))
+                                         a.daily_max_tokens, a.daily_max_cost, a.push_to, pq=a.pq))
         except OSError as e:
             ap.error(f"cannot listen on 127.0.0.1:{a.port}: {e}")
     if a.cmd == "skills":

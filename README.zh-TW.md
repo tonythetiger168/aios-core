@@ -21,7 +21,7 @@ Agent 需要一層類似作業系統的基礎：誰能呼叫哪個工具、記�
 - **預設本機模型改為 Gemma 4**（`gemma4:e4b`，Apache 2.0）；在有防護的設定下，27 種提示注入攻擊沒有一種成功。
 - **固定模型權重**（`--model-digest`）：本機模型的摘要一旦改變，就不會被呼叫。
 - **每台機器各自的節點 token**（`aios node-keys`、`swarm --node-keys`）：每台 worker 一個 token，可以只撤銷其中一台。
-- **代理使用後量子密碼學**（`aios identity`、`pip install "aios-os[pqc]"`）：每個 AIOS home 有一組混合身分，簽章用 ML-DSA-65（FIPS 204）＋ Ed25519，金鑰交換用 ML-KEM-768（FIPS 203）＋ X25519。審計錨點用它簽章；多機代理群的每個節點請求、回答與搬移中的 checkpoint 都封裝給 head 的金鑰，就算日後傳統金鑰交換被破解，今天錄下的流量仍然讀不出來。見[後量子密碼學](#後量子密碼學)。
+- **代理使用後量子密碼學**（`aios identity`、`pip install "aios-os[pqc]"`）：每個 AIOS home 有一組混合身分，簽章用 ML-DSA-65（FIPS 204）＋ Ed25519，金鑰交換用 ML-KEM-768（FIPS 203）＋ X25519。審計錨點與技能用它簽章；多機代理群與 AIOS 代理之間的 A2A 呼叫，每個請求、回答與搬移中的 checkpoint 都封裝給接收方的金鑰，就算日後傳統金鑰交換被破解，今天錄下的流量仍然讀不出來。見[後量子密碼學](#後量子密碼學)。
 - **針對 2026 年 10–11 月代理安全事件的強化**：審計日誌遮蔽憑證、會放鬆監督的心得與技能會標記出來等人確認，Windows 路徑花招（結尾的點、`:` 資料流、大小寫）不再能繞過範圍規則。
 
 ## 0.2.0 新功能
@@ -274,7 +274,8 @@ AIOS 代理在簽章與金鑰交換時使用後量子密碼學，而且一律與
 | 用途 | 演算法 | 標準 |
 |---|---|---|
 | 簽章（審計錨點） | ML-DSA-65 **與** Ed25519，兩個都要驗證通過 | FIPS 204 |
-| 金鑰交換（節點通訊） | ML-KEM-768 **與** X25519，以 HKDF-SHA256 合成 ChaCha20-Poly1305 金鑰 | FIPS 203 |
+| 簽章（技能，`SKILL.pqsig`） | ML-DSA-65 **與** Ed25519 | FIPS 204 |
+| 金鑰交換（節點通訊、AIOS 代理之間的 A2A） | ML-KEM-768 **與** X25519，以 HKDF-SHA256 合成 ChaCha20-Poly1305 金鑰 | FIPS 203 |
 
 ```bash
 pip install "aios-os[pqc]"                  # cryptography>=48（免費、開源）
@@ -285,7 +286,8 @@ aios doctor                                 # 顯示「post-quantum」與身分
 
 - **多機代理群**：`aios swarm --nodes` 使用（必要時自動建立）home 的身分，並在 `GET /node/pq` 公布公鑰。`aios node` 把每個請求封裝給它，token 放在信封裡而不是 header；head 的每個回答也會封裝，並綁定請求路徑。因此任務、回答以及在節點間搬移的代理 checkpoint 都能抵抗「先錄下、日後解密」，即使 Python 的 TLS 仍是傳統演算法。head 會印出給節點用的 `--head-pq-pin FINGERPRINT`：有 pin 的節點拒絕任何其他金鑰。head 加 `--node-pq require` 會拒絕沒封裝的節點，節點加 `--pq require` 會拒絕沒有金鑰的 head，任一邊設 `off` 就回到只用 TLS。
 - **退回機制**：沒有安裝 `cryptography` 時 AIOS 照舊運作（只有 TLS 與雜湊鏈）。`cryptography` 舊於 48（沒有 ML-KEM／ML-DSA）時，身分只用 Ed25519／X25519，`aios doctor` 會註明。混合金鑰絕不接受只有傳統演算法的簽章。
-- 尚未涵蓋：技能簽章仍使用 OpenSSH（`ssh-keygen -Y`），A2A 則依 A2A 協定自己的傳輸方式。
+- **技能**：`aios skills sign FOLDER` 不加 `--key` 時，會用 home 的身分簽章並寫出 `SKILL.pqsig`（加 `--key` 則照舊產生 OpenSSH 的 `SKILL.sig`）。使用者把 `NAME FINGERPRINT` 加進 `<home>/allowed_pq_signers`（或 `$AIOS_SKILL_PQ_SIGNERS`）就能信任某位發布者；`scan`、`trust`、`install` 與 `--require-signed` 兩種簽章都接受，任何一個無效，整個技能就算無效。登錄庫的封存檔也會帶上 `SKILL.pqsig`。
+- **A2A**：`aios a2a-serve` 會在代理卡片裡以擴充 `urn:aios:a2a:pq-seal:v1` 公布 home 的公鑰。AIOS 呼叫端（`--a2a NAME=URL`）會用 ML-KEM-768+X25519 封裝每個 JSON-RPC 請求，token 放在信封裡；伺服器的每個回答與串流事件也都會封裝。其他 A2A 用戶端照常運作，除非伺服器加了 `--pq require`。用 `AIOS_A2A_PQ_PIN_<NAME>=FINGERPRINT` 釘選代理的金鑰；`AIOS_A2A_PQ=require` 會拒絕沒有金鑰的代理，`off` 則關閉封裝。
 
 ## 照顧記憶
 
