@@ -27,6 +27,14 @@ Security model
   name an agent; an agent the node's policy lacks is refused. The head audits every task it handed
   out, with the node that answered.
 - Answers are data. They come back as text, capped at ANSWER_MAX characters.
+- Post-quantum sealing (aios_pqc, needs `cryptography>=48`): a head whose home has an identity (made
+  by `aios swarm --nodes` when the package is there) publishes its public key at GET /node/pq, and
+  nodes seal every request to it with ML-KEM-768+X25519 (the token travels inside, not in a header);
+  the head seals each answer with the same key. Tasks, answers and moving checkpoints so stay secret
+  even from someone who records the TLS traffic now and breaks classical key exchange later. A node
+  pins the head's key with --head-pq-pin FINGERPRINT (else it trusts the key the TLS-protected head
+  serves); --node-pq require on the head refuses unsealed requests, --pq require on a node refuses a
+  head without a key. Classical-only (`cryptography` < 48) keys seal with X25519 alone and say so.
 
 Moving a run (self-transfer)
 A run whose agent has `transfer = true` in the node's policy can move to another node of the same
@@ -41,7 +49,7 @@ nothing is copied or installed anywhere else. Workspace files stay on the node t
 the conversation moves. Both sides audit the move (head: node.move; nodes: status 'moved' / the
 resumed run). A task moves at most MAX_MOVES times, and does not go back to the node it left for
 MOVE_AVOID seconds (on a one-node cluster it then resumes there).
-Standard library only.
+Standard library only (the optional sealing uses `cryptography`).
 """
 import asyncio
 import collections
@@ -78,6 +86,7 @@ MAX_MOVES = 5  # times one task may move between nodes
 MOVE_AVOID = 60.0  # seconds a moved task stays away from the node it left
 REASON_MAX = 200
 DRAIN_WAIT = 60.0  # seconds a stopping node waits for its runs to move or finish
+SEALED_MAX = BODY_MAX * 4 // 3 + 16 * 1024  # bytes of a sealed body (base64 of up to BODY_MAX, + keys)
 
 
 def _size(obj) -> int:
@@ -407,8 +416,14 @@ class HubServer:
     each with `Authorization: Bearer <token>`. TLS when certfile is given (required off loopback)."""
 
     def __init__(self, hub: Hub, token: str | None, host: str = "127.0.0.1", port: int = 0,
-                 certfile: str | None = None, keyfile: str | None = None, keys: NodeKeys | None = None):
-        """keys: per-node tokens; then the shared `token` is not accepted (pass None)."""
+                 certfile: str | None = None, keyfile: str | None = None, keys: NodeKeys | None = None,
+                 pq=None, pq_require: bool = False):
+        """keys: per-node tokens; then the shared `token` is not accepted (pass None).
+        pq: an aios_pqc.Identity to accept sealed requests with; pq_require: refuse unsealed ones."""
+        if pq_require and pq is None:
+            raise ValueError("--node-pq require needs an identity (pip install 'cryptography>=48')")
+        self.pq, self.pq_require = pq, pq_require
+        self.pq_public = pq.public() if pq is not None else None
         if keys is not None:
             token = None
         elif not token or len(token) < 16:
@@ -464,22 +479,35 @@ class HubServer:
             def log_message(self, *_):
                 pass
 
+            pq_key = None  # set while answering a sealed request: the answer is sealed with it
+
             def reply(self, code: int, obj):
                 body = json.dumps(obj).encode()
+                ctype = "application/json"
+                if self.pq_key is not None and code == 200:
+                    import aios_pqc
+                    body = json.dumps(aios_pqc.seal_reply(self.pq_key, body, self.path.encode())).encode()
+                    ctype = aios_pqc.ENVELOPE_TYPE
                 self.send_response(code)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
-            def authed(self) -> bool | str:
+            def authed(self, got: str | None = None) -> bool | str:
                 """False, True (the shared token) or the node name a per-node token belongs to."""
-                got = self.headers.get("Authorization", "")
+                got = self.headers.get("Authorization", "") if got is None else got
                 if srv.keys is not None:
                     return got.startswith("Bearer ") and srv.keys.identify(got[7:]) or False
                 return hmac.compare_digest(got.encode(), f"Bearer {srv.token}".encode())
 
             def do_GET(self):
+                if self.path == "/node/pq":  # the public key nodes seal to (public: no token needed)
+                    if srv.pq_public is None:
+                        return self.reply(404, {"error": "this head has no post-quantum identity"})
+                    return self.reply(200, {"identity": srv.pq_public, "require": srv.pq_require})
+                if srv.pq_require:  # status would go out unsealed
+                    return self.reply(403, {"error": "this head only answers sealed requests"})
                 if self.path != "/node/status":
                     return self.reply(404, {"error": "not found"})
                 if not self.authed():
@@ -491,13 +519,34 @@ class HubServer:
                     n = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
                     n = -1
-                if n < 0 or n > BODY_MAX:
+                sealed = self.headers.get("Content-Type", "").startswith("application/aios-pq")
+                if n < 0 or n > (SEALED_MAX if sealed else BODY_MAX):
                     aios_a2a.drain_body(self.rfile, n, self.connection)
                     return self.reply(413, {"error": "request too large"})
                 raw = self.rfile.read(n)  # read before refusing: Windows resets unread connections
-                who = self.authed()
+                auth = None
+                if sealed:
+                    if srv.pq is None:
+                        return self.reply(400, {"error": "this head has no post-quantum identity"})
+                    import aios_pqc
+                    try:
+                        inner, key = aios_pqc.open_sealed(srv.pq, json.loads(raw), self.path.encode())
+                        inner = json.loads(inner)
+                        if not isinstance(inner, dict) or len(raw) > SEALED_MAX:
+                            raise ValueError
+                    except (ValueError, aios_pqc.PQError):
+                        return self.reply(400, {"error": "bad sealed request"})
+                    auth, raw = str(inner.get("auth", "")), json.dumps(inner.get("body") or {}).encode()
+                    if len(raw) > BODY_MAX:
+                        return self.reply(413, {"error": "request too large"})
+                elif srv.pq_require:
+                    return self.reply(403, {"error": "this head only takes sealed (post-quantum) requests: "
+                                                     "install cryptography>=48 on the node"})
+                who = self.authed(auth)
                 if not who:
                     return self.reply(401, {"error": "bad token"})
+                if sealed:
+                    self.pq_key = key  # only an authenticated node gets a sealed answer
                 try:
                     req = json.loads(raw or b"{}")
                     # a per-node token names its node: what the request claims does not count
@@ -552,7 +601,20 @@ def parse_listen(spec: str) -> tuple[str, int]:
 class HeadClient:
     """Talks to a head. Blocking calls (use from a thread)."""
 
-    def __init__(self, url: str, token: str, cafile: str | None = None):
+    def __init__(self, url: str, token: str, cafile: str | None = None, pq: str = "auto",
+                 pq_pin: str | None = None):
+        """pq: 'auto' (seal when the head has a key and cryptography is here), 'require' or 'off'.
+        pq_pin: the head's identity fingerprint; implies 'require' and refuses any other key."""
+        if pq not in ("auto", "require", "off"):
+            raise ValueError("pq must be auto, require or off")
+        if pq_pin:
+            pq = "require"
+        self.pq, self.pq_pin, self.head_pub = pq, (pq_pin or "").lower() or None, None
+        self._pq_checked = pq == "off"
+        if pq == "require":
+            import aios_pqc
+            if not aios_pqc.level():
+                raise ValueError("--pq require: " + aios_pqc.describe())
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"--head {url!r}: give http(s)://host:port")
@@ -563,13 +625,55 @@ class HeadClient:
         self.base, self.token = f"{u.scheme}://{u.netloc}", token
         self.ctx = ssl.create_default_context(cafile=cafile) if u.scheme == "https" else None
 
+    def check_pq(self) -> dict | None:
+        """Fetch (once) the head's public identity to seal to. -> it, or None (unsealed)."""
+        if self._pq_checked:
+            return self.head_pub
+        import aios_pqc
+        if not aios_pqc.level():
+            self._pq_checked = True  # auto without the package: TLS only, as before
+            return None
+        req = urllib.request.Request(self.base + "/node/pq", headers={"User-Agent": "aios-node"})
+        try:
+            with urllib.request.urlopen(req, timeout=30, context=self.ctx) as r:
+                pub = aios_pqc.check_public(json.loads(r.read(64 * 1024)).get("identity"))
+        except urllib.error.HTTPError as e:
+            if e.code != 404 or self.pq == "require":
+                raise OSError(f"the head has no post-quantum key (HTTP {e.code})" if e.code == 404 else
+                              f"head answered HTTP {e.code}") from None
+            pub = None
+        except (ValueError, AttributeError, aios_pqc.PQError) as e:
+            raise OSError(f"the head's post-quantum key is unusable: {e}") from None
+        if pub is not None and pub["alg"] == aios_pqc.ALG_HYBRID and aios_pqc.level() != "hybrid":
+            raise OSError("the head seals with ML-KEM, this machine's cryptography cannot: "
+                          "pip install -U 'cryptography>=48'")
+        if pub is not None and self.pq_pin and pub["fp"] != self.pq_pin:
+            raise PermissionError(f"the head's post-quantum key {pub['fp']} is not the pinned {self.pq_pin}")
+        self.head_pub, self._pq_checked = pub, True
+        return pub
+
     def _post(self, path: str, body: dict, timeout: float = 30) -> dict:
-        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Authorization": f"Bearer {self.token}",
-                                              "Content-Type": "application/json", "User-Agent": "aios-node"})
+        pub = self.check_pq()
+        data, key = json.dumps(body).encode(), None
+        headers = {"Content-Type": "application/json", "User-Agent": "aios-node"}
+        if pub is not None:
+            import aios_pqc
+            env, key = aios_pqc.seal(pub, json.dumps({"auth": f"Bearer {self.token}", "body": body}).encode(),
+                                     path.encode())
+            data, headers["Content-Type"] = json.dumps(env).encode(), aios_pqc.ENVELOPE_TYPE
+        else:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=self.ctx) as r:
-                return json.loads(r.read(BODY_MAX + 1)[:BODY_MAX])
+                raw = r.read(SEALED_MAX + 1)
+                if key is None:
+                    return json.loads(raw[:BODY_MAX])
+                import aios_pqc
+                try:
+                    return json.loads(aios_pqc.open_reply(key, json.loads(raw), path.encode()))
+                except (ValueError, aios_pqc.PQError) as e:
+                    raise OSError(f"the head's sealed answer does not check out: {e}") from None
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise PermissionError("the head refused the node token") from None

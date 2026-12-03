@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Post-quantum cryptography for agents** (`aios identity`, `pip install "aios-os[pqc]"`, new module
+  `aios_pqc`): a hybrid identity per AIOS home, ML-DSA-65 + Ed25519 signatures (FIPS 204) and
+  ML-KEM-768 + X25519 key exchange (FIPS 203), via `cryptography>=48`. Audit anchors are signed and
+  `aios audit --verify --anchors FILE --signer PUB` requires it. Multi-machine swarms seal every node
+  request (token inside), answer and moving checkpoint to the head's key (`GET /node/pq`,
+  `aios node --head-pq-pin`, `--node-pq` / `--pq auto|require|off`). Classical-only with an older
+  `cryptography`; unchanged without it. `aios doctor` reports both.
 - **WebAssembly sandbox** (`--sandbox wasm`, `pip install "aios-os[wasm]"`): `run_python` in CPython
   compiled to WASI under wasmtime, on any OS: no network, the workspace read-only, a throwaway
   `/tmp`, fuel and memory budgets plus a timeout. The interpreter is pinned by SHA-256; asking for

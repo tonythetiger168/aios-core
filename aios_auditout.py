@@ -247,13 +247,34 @@ def read_anchors(path: str) -> tuple[list[dict], str | None]:
     return out, None
 
 
-def verify_anchors(db: sqlite3.Connection, path: str) -> dict:
+def anchor_message(a: dict) -> bytes:
+    """What an anchor's signature covers (aios_pqc hybrid signature over ts, id and head)."""
+    return json.dumps({"ts": a.get("ts"), "id": a["id"], "head": a["head"]}, sort_keys=True,
+                      separators=(",", ":")).encode()
+
+
+def verify_anchors(db: sqlite3.Connection, path: str, signer: dict | None = None, require: bool = True) -> dict:
     """Check the chain, then that every anchored entry still has its anchored hash.
-    Returns {'ok', 'anchors', 'problem', 'chain'} (chain: the verify_audit result)."""
+    signer: a public identity (aios_pqc); then every anchor must carry its valid signature (require=False:
+    every anchor that carries a signature, for files begun before the home had an identity).
+    Returns {'ok', 'anchors', 'signed', 'problem', 'chain'} (chain: the verify_audit result)."""
     chain = wd.verify_audit(db)
     anchors, problem = read_anchors(path)
     if problem is None and not chain["ok"]:
         problem = chain["problem"]
+    signed = 0
+    if problem is None and signer is not None:
+        import aios_pqc
+        for a in anchors:
+            if not require and "sig" not in a:
+                continue
+            try:
+                aios_pqc.verify(signer, anchor_message(a), a.get("sig"))
+            except aios_pqc.PQError as e:
+                problem = (f"anchor of entry {a['id']} ({a.get('ts')}) is not signed by {signer.get('fp')}: {e}"
+                           if a.get("sig") else f"anchor of entry {a['id']} ({a.get('ts')}) is not signed")
+                break
+            signed += 1
     if problem is None:
         for a in anchors:
             row = db.execute("SELECT hash FROM audit WHERE id=?", (a["id"],)).fetchone()
@@ -265,12 +286,13 @@ def verify_anchors(db: sqlite3.Connection, path: str) -> dict:
                 problem = (f"entry {a['id']} no longer has the hash anchored at {a.get('ts')}: the log up to "
                            "it was rewritten since")
                 break
-    return {"ok": problem is None, "anchors": len(anchors), "problem": problem, "chain": chain}
+    return {"ok": problem is None, "anchors": len(anchors), "signed": signed, "problem": problem, "chain": chain}
 
 
-def anchor(db: sqlite3.Connection, path: str, now=None) -> dict:
+def anchor(db: sqlite3.Connection, path: str, now=None, identity=None) -> dict:
     """Append the chain head to `path` if it moved since the last anchor, after checking the chain and
-    the earlier anchors. Returns {'written', 'id', 'head', 'problem'}; nothing is written on a problem."""
+    the earlier anchors. identity (aios_pqc.Identity): sign the anchor (ML-DSA-65+Ed25519).
+    Returns {'written', 'id', 'head', 'problem'}; nothing is written on a problem."""
     v = verify_anchors(db, path)
     if not v["ok"]:
         return {"written": False, "id": None, "head": None, "problem": v["problem"]}
@@ -281,7 +303,10 @@ def anchor(db: sqlite3.Connection, path: str, now=None) -> dict:
     anchors, _ = read_anchors(path)
     if anchors and anchors[-1]["id"] == rid and anchors[-1]["head"] == head:
         return {"written": False, "id": rid, "head": head, "problem": None}
-    line = json.dumps({"ts": wd.iso(now or datetime.now()), "id": rid, "head": head}) + "\n"
+    a = {"ts": wd.iso(now or datetime.now()), "id": rid, "head": head}
+    if identity is not None:
+        a["sig"] = identity.sign(anchor_message(a))
+    line = json.dumps(a) + "\n"
     with open(path, "a", encoding="utf-8") as f:
         f.write(line)
         f.flush()

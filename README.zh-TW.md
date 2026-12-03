@@ -21,6 +21,7 @@ Agent 需要一層類似作業系統的基礎：誰能呼叫哪個工具、記�
 - **預設本機模型改為 Gemma 4**（`gemma4:e4b`，Apache 2.0）；在有防護的設定下，27 種提示注入攻擊沒有一種成功。
 - **固定模型權重**（`--model-digest`）：本機模型的摘要一旦改變，就不會被呼叫。
 - **每台機器各自的節點 token**（`aios node-keys`、`swarm --node-keys`）：每台 worker 一個 token，可以只撤銷其中一台。
+- **代理使用後量子密碼學**（`aios identity`、`pip install "aios-os[pqc]"`）：每個 AIOS home 有一組混合身分，簽章用 ML-DSA-65（FIPS 204）＋ Ed25519，金鑰交換用 ML-KEM-768（FIPS 203）＋ X25519。審計錨點用它簽章；多機代理群的每個節點請求、回答與搬移中的 checkpoint 都封裝給 head 的金鑰，就算日後傳統金鑰交換被破解，今天錄下的流量仍然讀不出來。見[後量子密碼學](#後量子密碼學)。
 - **針對 2026 年 10–11 月代理安全事件的強化**：審計日誌遮蔽憑證、會放鬆監督的心得與技能會標記出來等人確認，Windows 路徑花招（結尾的點、`:` 資料流、大小寫）不再能繞過範圍規則。
 
 ## 0.2.0 新功能
@@ -264,6 +265,27 @@ python aios.py audit --home ~/aios-data --verify --anchors /mnt/backup/aios-anch
 
 - `--audit-sink URL` 把該 `aios.db` 上任何 AIOS 程序（chat、`serve`、`a2a-serve`、定時任務）寫入的每筆新紀錄，以 JSON 批次 POST 出去：`{"source": "aios", "host": ..., "entries": [{"id", "ts", "agent", "tool", "args", "result", "status", "hash"}]}`。由背景執行緒傳送，收集端再慢也不會拖慢任務。送到哪一筆記錄在 `aios.db` 裡：收集端掛掉時紀錄會等著，恢復後（包括重新啟動後）再送出。至少送達一次（可用 `hash` 去掉重複的批次）。只接受 HTTPS，送到本機除外；遇到轉址算失敗；`AIOS_AUDIT_SINK_TOKEN` 會以 `Authorization: Bearer` 送出。參數中名稱像密鑰的欄位（`password`、`token`、`api_key`、`authorization` 等）在寫入審計日誌前就換成 `[redacted]`，本機日誌和這份副本都不會留下明文；結果仍照原樣儲存與送出，所以只送給你信得過、可以看整份日誌的收集端。`aios status` 會顯示落後多少筆；連續失敗 15 分鐘後看門狗會發出 `audit-sink-failing`。搭配 `--once` 時，會在那一輪結束時盡量送出。
 - `--anchor FILE` 每 `--anchor-every` 秒（預設 3600）以及守護程式停止時，若日誌有新增，就在 FILE 附加一行 `{"ts", "id", "head"}`。每一行把第 `id` 筆紀錄綁定到它的雜湊：之後若日誌在那一筆之前被改寫，或被截短到那一筆之前，`aios audit --verify --anchors FILE` 就會失敗，守護程式下次錨定時也會發出 `audit-tampered`。驗證不過的鏈絕不會被錨定。請把 FILE 放在另一顆磁碟、掛載的共享資料夾或代理所用帳號寫不到的機器上；跟 `aios.db` 放在一起只能防手誤。
+- home 有身分時（`aios identity --init`），每個錨點還會帶一個後量子混合簽章（`"sig"`：ML-DSA-65 ＋ Ed25519）。`aios audit --verify --anchors FILE --signer me.pub` 會要求每個錨點都由那把金鑰簽章，所以就算有人同時能改 `aios.db` 和錨點檔，沒有私鑰也偽造不出對得上的錨點。不加 `--signer` 時，帶簽章的錨點會用這個 home 自己的金鑰檢查。
+
+## 後量子密碼學
+
+AIOS 代理在簽章與金鑰交換時使用後量子密碼學，而且一律與傳統演算法**混合**使用：即使年輕的後量子演算法日後被發現漏洞，強度也不會比原本差。
+
+| 用途 | 演算法 | 標準 |
+|---|---|---|
+| 簽章（審計錨點） | ML-DSA-65 **與** Ed25519，兩個都要驗證通過 | FIPS 204 |
+| 金鑰交換（節點通訊） | ML-KEM-768 **與** X25519，以 HKDF-SHA256 合成 ChaCha20-Poly1305 金鑰 | FIPS 203 |
+
+```bash
+pip install "aios-os[pqc]"                  # cryptography>=48（免費、開源）
+aios identity --init --home ~/aios-data     # HOME/identity.key，只有擁有者可讀；不會被覆蓋
+aios identity --home ~/aios-data --export me.pub   # 公開的一半，交給要驗證的人
+aios doctor                                 # 顯示「post-quantum」與身分
+```
+
+- **多機代理群**：`aios swarm --nodes` 使用（必要時自動建立）home 的身分，並在 `GET /node/pq` 公布公鑰。`aios node` 把每個請求封裝給它，token 放在信封裡而不是 header；head 的每個回答也會封裝，並綁定請求路徑。因此任務、回答以及在節點間搬移的代理 checkpoint 都能抵抗「先錄下、日後解密」，即使 Python 的 TLS 仍是傳統演算法。head 會印出給節點用的 `--head-pq-pin FINGERPRINT`：有 pin 的節點拒絕任何其他金鑰。head 加 `--node-pq require` 會拒絕沒封裝的節點，節點加 `--pq require` 會拒絕沒有金鑰的 head，任一邊設 `off` 就回到只用 TLS。
+- **退回機制**：沒有安裝 `cryptography` 時 AIOS 照舊運作（只有 TLS 與雜湊鏈）。`cryptography` 舊於 48（沒有 ML-KEM／ML-DSA）時，身分只用 Ed25519／X25519，`aios doctor` 會註明。混合金鑰絕不接受只有傳統演算法的簽章。
+- 尚未涵蓋：技能簽章仍使用 OpenSSH（`ssh-keygen -Y`），A2A 則依 A2A 協定自己的傳輸方式。
 
 ## 照顧記憶
 
