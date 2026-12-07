@@ -182,7 +182,7 @@ async def run(home: str, provider, budget, question: str | None = None, ask=inpu
         if question:
             print(await k._run(agent, question))
             return 0
-        print("AIOS 小管家 ready (read-only: it explains and suggests commands, you run them).  /reset  /quit")
+        print("AIOS assistant ready (read-only: it explains and suggests commands, you run them).  /reset  /quit")
         while True:
             try:
                 line = (await asyncio.to_thread(ask, "you> ")).strip()
@@ -208,7 +208,7 @@ async def run(home: str, provider, budget, question: str | None = None, ask=inpu
 
 
 def add_parser(sub, add_model_flags):
-    p = sub.add_parser("assistant", help="AIOS 小管家: a built-in agent that reads this home's state and tells you "
+    p = sub.add_parser("assistant", help="the AIOS assistant: a built-in agent that reads this home's state and tells you "
                                          "what to run (read-only; local model by default, $0)")
     p.add_argument("question", nargs="*", help="ask once and exit; without it, a conversation")
     p.add_argument("--home", default=".", help="the AIOS home to look after (folder with aios.db)")
