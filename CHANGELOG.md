@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **AIOS assistant** (`aios assistant`, new module `aios_assistant`): a built-in agent (小管家) that
+  reads this home's status, approvals, audit log, alerts, jobs, supervisor actions, `aios doctor` and
+  command help through read-only tools, and answers with the exact commands for a person to run. It
+  changes nothing itself, runs on a local model by default (`gemma4:e4b`, `$AIOS_ASSISTANT_MODEL`,
+  50,000 tokens a question), and tags audit/approval/alert/job text as untrusted.
 - **Post-quantum cryptography for agents** (`aios identity`, `pip install "aios-os[pqc]"`, new module
   `aios_pqc`): a hybrid identity per AIOS home, ML-DSA-65 + Ed25519 signatures (FIPS 204) and
   ML-KEM-768 + X25519 key exchange (FIPS 203), via `cryptography>=48`. Audit anchors are signed and

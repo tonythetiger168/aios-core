@@ -14,6 +14,7 @@ Agents need an operating-system-like layer: who may call which tool, what is rem
 
 ## What's new since 0.2.0
 
+- **AIOS assistant** (`aios assistant`, 小管家): a built-in agent that looks after your AIOS with you. Ask "anything waiting for me?" or "why did the digest job stop?"; it reads status, approvals, the audit log, alerts, jobs and the supervisor, then gives you the exact command to run. Read-only, on a local model by default ($0). See [AIOS assistant](#aios-assistant).
 - **Self-improvement, live** (`aios improve`): agents learn lessons from their own runs; a new playbook goes live only if it does at least as well on your evals, and rolls back if it does worse. Code and policy patches need a person.
 - **Supervises itself** (`aios supervisor`): the daemon pauses failing or injected-looking jobs and holds risky agents on its own; only a person releases them.
 - **Agents as chat bots** (`aios bot`): tag an agent in a Telegram chat and it answers in the thread, as a tainted, capped run.
@@ -333,6 +334,24 @@ python aios.py undo --run 20261026-101500-ab12   # a specific run from --list
 - A file changed again after the run (by you or a later run) is skipped, and `undo` exits 1, so newer work is never thrown away silently. Undo the later run first, or pass `--force`.
 - Each undo is written to the audit log. Versions are kept 30 days; a previous file over 1 MB is not kept (undo says so).
 - Not covered: `run_python` (it can only write its own temporary folder) and MCP tools, which write wherever their server can.
+
+## AIOS assistant
+
+`aios assistant` is a ready-made agent that knows AIOS and looks after this home with you (小管家). Ask in plain words, in any language:
+
+```bash
+ollama pull gemma4:e4b                       # once; the assistant's default model, free and local
+aios assistant "anything waiting for me?"    # one question
+aios assistant --home ~/aios-data           # a conversation about another home (/reset, /quit)
+aios assistant --model gemma4:12b           # a bigger local model (or $AIOS_ASSISTANT_MODEL)
+```
+
+It answers from this home's real state through its own tools: `aios_status`, `aios_approvals`, `aios_audit` (filter by agent or status), `aios_alerts`, `aios_jobs`, `aios_supervisor`, `aios_doctor`, and `aios_help` (the real flags of any command, so the commands it suggests exist).
+
+- **It changes nothing.** Every tool is read-only; it has no files, code, network or helper agents. When something should be done, it gives you the command (`aios supervisor --release 3`, `aios jobs add ...`) and you run it.
+- **Free by default**: a local Ollama model, capped at 50,000 tokens a question. `--provider anthropic` works too and says it is paid.
+- **Injection-aware**: approvals, audit entries, alerts and jobs can hold text an attacker wrote, so those results are tagged untrusted and the prompt says to treat them as data. Its own calls are audited like any agent's (and left out of what `aios_audit` shows it).
+- Not offered through `aios bot` or A2A on purpose: your audit log and approvals are not for everyone in a group chat.
 
 ## Self-improvement
 
