@@ -5507,6 +5507,8 @@ def parser() -> argparse.ArgumentParser:
         add_swarm_flags(p)
     import aios_improve
     aios_improve.add_parser(sub, add_model_flags)
+    import aios_assistant
+    aios_assistant.add_parser(sub, add_model_flags)
     dmo = sub.add_parser("demo", help="run the scripted demo (risky tools are refused: no approver)")
     for p in (sv, dm, sw, nd):
         p.add_argument("--approvals", choices=["none", "console"], default="none",
@@ -5549,6 +5551,9 @@ def cli():
         apply_swarm_flags(a, ap)
     if a.cmd == "demo":
         return asyncio.run(demo())
+    if a.cmd == "assistant":
+        import aios_assistant
+        raise SystemExit(aios_assistant.main(a, ap))
     if a.cmd == "swarm":
         provider, budget = build_model(a, ap, default_tokens=50_000)  # unattended: always capped
         try:
