@@ -276,7 +276,8 @@ AIOS agents use post-quantum cryptography where they sign or exchange keys, alwa
 |---|---|---|
 | Signatures (audit anchors) | ML-DSA-65 **and** Ed25519, both must verify | FIPS 204 |
 | Signatures (skills, `SKILL.pqsig`) | ML-DSA-65 **and** Ed25519 | FIPS 204 |
-| Key exchange (node traffic, A2A between AIOS agents) | ML-KEM-768 **and** X25519, combined with HKDF-SHA256 into a ChaCha20-Poly1305 key | FIPS 203 |
+| Signatures (approved self-patches, registry skills) | ML-DSA-65 **and** Ed25519 | FIPS 204 |
+| Key exchange (node traffic, A2A between AIOS agents, backups of `aios.db`) | ML-KEM-768 **and** X25519, combined with HKDF-SHA256 into a ChaCha20-Poly1305 key | FIPS 203 |
 
 ```bash
 pip install "aios-os[pqc]"                  # cryptography>=48 (free, open source)
@@ -289,6 +290,10 @@ aios doctor                                 # shows "post-quantum" and the ident
 - **Fallback**: with no `cryptography` package AIOS runs as before (TLS and hash chains only). With a `cryptography` older than 48 (no ML-KEM/ML-DSA) identities are Ed25519/X25519 only and `aios doctor` says so. A hybrid key never accepts a classical-only signature.
 - **Skills**: `aios skills sign FOLDER` without `--key` signs with the home's identity and writes `SKILL.pqsig` (with `--key` it still makes the OpenSSH `SKILL.sig`). Users allow a publisher by adding `NAME FINGERPRINT` to `<home>/allowed_pq_signers` (or `$AIOS_SKILL_PQ_SIGNERS`); `scan`, `trust`, `install` and `--require-signed` accept either signature, and any invalid one makes the skill invalid. Registry archives carry `SKILL.pqsig` too.
 - **A2A**: `aios a2a-serve` lists the home's public key in its agent card as the extension `urn:aios:a2a:pq-seal:v1`. An AIOS caller (`--a2a NAME=URL`) then seals every JSON-RPC request with ML-KEM-768+X25519, with the token inside the envelope, and the server seals each answer and streamed event. Other A2A clients keep working unless the server runs with `--pq require`. Pin an agent's key with `AIOS_A2A_PQ_PIN_<NAME>=FINGERPRINT`. `AIOS_A2A_PQ=require` refuses agents without a key, and `off` turns sealing off.
+- **Backups** (`aios backup` / `aios restore`): `aios.db` holds memory, conversations, the audit log and approvals, and backups usually live on a NAS or cloud drive, the classic "harvest now, decrypt later" target. `aios backup --home H --out FILE [--to other.pub]` takes a consistent snapshot (safe while the daemon runs), encrypts it in ChaCha20-Poly1305 chunks under a random file key, seals that key with ML-KEM-768+X25519 to the home's identity and to each `--to` key, and signs it with ML-DSA-65+Ed25519. `aios restore FILE --home H [--signer PUB] [--dry-run] [--force]` checks the signature before decrypting, then the digest and SQLite's integrity check, and keeps the previous `aios.db` beside the restored one. Without `cryptography` it refuses instead of writing the database in the clear. `identity.key` is never inside a backup: keep a copy of it separately, since it is what opens them.
+- **Self-patches**: `aios improve patches` shows each patch's digest; `aios improve approve-patch N --digest D` refuses any diff other than the one you reviewed. When the home has an identity, the decision (patch digest, path, outcome) is signed with ML-DSA-65+Ed25519 and kept with the patch; the audit entry names the key, and `aios_improve.verify_receipt` checks it with only the public key.
+- **Public skill registry**: `scripts/build-registry.py --pq-identity identity.key` signs every published skill with `SKILL.pqsig` and copies `allowed_pq_signers` to the site. The registry workflow does this when the repository secret `AIOS_REGISTRY_PQ_IDENTITY` holds an identity file.
+- **Not changed, on purpose**: webhook, LINE and console checks use HMAC-SHA256 and the bots' platforms use their own TLS. Symmetric primitives with 256-bit keys are not broken by known quantum algorithms (Grover's search only halves their strength), so they stay as they are.
 
 ## Looking after memory
 

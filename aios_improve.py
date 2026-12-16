@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS improve_spend(ts TEXT, key TEXT, tokens INTEGER, cost
 CREATE TABLE IF NOT EXISTS improve_state(key TEXT PRIMARY KEY, last_round TEXT);
 CREATE TABLE IF NOT EXISTS improve_patches(
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, agent TEXT, path TEXT, diff TEXT, reason TEXT,
-    tainted INTEGER, status TEXT DEFAULT 'pending', decided_ts TEXT, detail TEXT DEFAULT '');
+    tainted INTEGER, status TEXT DEFAULT 'pending', decided_ts TEXT, detail TEXT DEFAULT '', sig TEXT DEFAULT '');
 """
 
 now_iso = lambda: datetime.now().isoformat(timespec="seconds")
@@ -75,6 +75,8 @@ now_iso = lambda: datetime.now().isoformat(timespec="seconds")
 
 def ensure(db: sqlite3.Connection):
     db.executescript(SCHEMA)
+    if "sig" not in {r[1] for r in db.execute("PRAGMA table_info(improve_patches)")}:  # made before signing
+        db.execute("ALTER TABLE improve_patches ADD COLUMN sig TEXT DEFAULT ''")
 
 
 def _audit(store, tool: str, args: dict, result: str, status: str = "ok"):
@@ -605,11 +607,19 @@ def patch_paths(diff: str) -> list[str]:
 
 def patches(db, status: str | None = None) -> list[dict]:
     ensure(db)
-    q, p = "SELECT id, ts, agent, path, diff, reason, tainted, status, decided_ts, detail FROM improve_patches", ()
+    q, p = "SELECT id, ts, agent, path, diff, reason, tainted, status, decided_ts, detail, sig FROM improve_patches", ()
     if status:
         q, p = q + " WHERE status=?", (status,)
-    keys = ("id", "ts", "agent", "path", "diff", "reason", "tainted", "status", "decided_ts", "detail")
-    return [dict(zip(keys, r)) for r in db.execute(q + " ORDER BY id", p)]
+    keys = ("id", "ts", "agent", "path", "diff", "reason", "tainted", "status", "decided_ts", "detail", "sig")
+    out = []
+    for r in db.execute(q + " ORDER BY id", p):
+        d = dict(zip(keys, r))
+        try:
+            d["sig"] = json.loads(d["sig"]) if d["sig"] else None
+        except ValueError:
+            d["sig"] = None
+        out.append(d)
+    return out
 
 
 def _git_apply(root: Path, diff: str, *flags) -> subprocess.CompletedProcess:
@@ -628,14 +638,40 @@ def default_check(root: Path, path: str) -> list[list[str]]:
     return checks
 
 
-def approve_patch(store, pid: int, root: Path, check: str | None = None, timeout: float = 600) -> dict:
-    """Apply patch `pid` (a person's decision), run the health check, and reverse it if it fails."""
+def patch_digest(diff: str) -> str:
+    """SHA-256 of a patch's diff: `patches` prints its first 16 hex, `approve-patch --digest` pins it."""
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
+
+
+def receipt(pid: int, path: str, sha256: str, status: str) -> bytes:
+    """What a signed patch decision covers (see approve_patch's identity)."""
+    return b"aios-patch\0" + json.dumps({"id": pid, "path": path, "sha256": sha256, "status": status},
+                                        sort_keys=True, separators=(",", ":")).encode()
+
+
+def verify_receipt(row: dict, pub: dict) -> None:
+    """Check the signed decision on a patch (a row of patches()): it must be `pub`'s signature over
+    this exact diff and outcome. Raises aios_pqc.PQError."""
+    import aios_pqc
+    aios_pqc.verify(pub, receipt(row["id"], row["path"], patch_digest(row["diff"]), row["status"]), row.get("sig"))
+
+
+def approve_patch(store, pid: int, root: Path, check: str | None = None, timeout: float = 600,
+                  digest: str | None = None, identity=None) -> dict:
+    """Apply patch `pid` (a person's decision), run the health check, and reverse it if it fails.
+    digest: the start (8+ hex) of the patch_digest the person reviewed; any other diff is refused.
+    identity (aios_pqc.Identity): sign the decision (ML-DSA-65+Ed25519, kept with the patch; the audit
+    entry names the key), so who approved exactly which code change can be checked later with only
+    the public key (verify_receipt)."""
     ensure(store.db)
     row = next((p for p in patches(store.db) if p["id"] == pid), None)
     if not row:
         raise ValueError(f"no patch #{pid}")
     if row["status"] != "pending":
         raise ValueError(f"patch #{pid} is {row['status']}")
+    sha = patch_digest(row["diff"])
+    if digest is not None and (len(digest) < 8 or not sha.startswith(digest.lower())):
+        raise ValueError(f"patch #{pid} is not the one reviewed: its digest is {sha[:16]}")
     if shutil.which("git") is None:
         raise RuntimeError("applying patches needs git on PATH")
     if patch_paths(row["diff"]) != [row["path"]]:
@@ -662,12 +698,15 @@ def approve_patch(store, pid: int, root: Path, check: str | None = None, timeout
             status, detail = "rolled_back", "health check failed, reversed: " + failed.strip()
         else:
             status, detail = "applied", "applied; health check passed (restart running AIOS processes to load code)"
-    store.db.execute("UPDATE improve_patches SET status=?, decided_ts=?, detail=? WHERE id=?",
-                     (status, now_iso(), detail, pid))
+    sig = identity.sign(receipt(pid, row["path"], sha, status)) if identity is not None else None
+    store.db.execute("UPDATE improve_patches SET status=?, decided_ts=?, detail=?, sig=? WHERE id=?",
+                     (status, now_iso(), detail, json.dumps(sig) if sig else "", pid))
     store.db.commit()
-    _audit(store, "patch", {"id": pid, "path": row["path"], "by": "person"}, detail,
-           "ok" if status == "applied" else "error")
-    return {**row, "status": status, "detail": detail}
+    args = {"id": pid, "path": row["path"], "by": "person", "sha256": sha, "status": status}
+    if sig:
+        args["signed_by"] = sig["fp"]
+    _audit(store, "patch", args, detail, "ok" if status == "applied" else "error")
+    return {**row, "status": status, "detail": detail, "sig": sig}
 
 
 def reject_patch(store, pid: int, why: str = "") -> bool:
@@ -737,6 +776,7 @@ def add_parser(sub, add_model_flags):
     p.add_argument("--daily-cost", type=float, help="run/loop: eval USD per 24h before pausing (needs --price-in/out)")
     p.add_argument("--check", help="approve-patch: health check command (default: compile/parse it, import aios)")
     p.add_argument("--root", help="approve-patch: folder the patch applies to (default: the AIOS folder)")
+    p.add_argument("--digest", help="approve-patch: the digest `patches` showed (8+ hex); refuse any other diff")
     p.add_argument("--why", default="", help="reject/rollback/reject-patch: reason, kept in the record")
     add_model_flags(p)
     return p
@@ -804,12 +844,13 @@ def cli(a, ap, build_model, load_policy) -> int:
         if a.action == "patches":
             rows = patches(store.db)
             for r in rows:
-                print(f"#{r['id']} {r['ts']} {r['status']:<11} {r['agent']} -> {r['path']}"
+                print(f"#{r['id']} {r['ts']} {r['status']:<11} {r['agent']} -> {r['path']} "
+                      f"[{patch_digest(r['diff'])[:16]}]"
                       f"{'  [tainted]' if r['tainted'] else ''}: {r['reason']}")
                 if r["status"] == "pending":
                     print("  " + r["diff"].strip().replace("\n", "\n  "))
                 elif r["detail"]:
-                    print(f"  {r['detail']}")
+                    print(f"  {r['detail']}" + (f" (decision signed by {r['sig']['fp']})" if r["sig"] else ""))
             if not rows:
                 print("no patches filed")
             return 0
@@ -819,7 +860,13 @@ def cli(a, ap, build_model, load_policy) -> int:
             if a.action == "reject-patch":
                 return 0 if reject_patch(store, a.version, a.why) else 1
             root = Path(a.root).resolve() if a.root else Path(aios.__file__).resolve().parent
-            r = approve_patch(store, a.version, root, a.check)
+            ident = None
+            try:
+                import aios_pqc
+                ident = aios_pqc.home_identity(base)
+            except (OSError, aios_pqc.PQError) as e:
+                print(f"[aios] decision not signed: {e}", file=sys.stderr)
+            r = approve_patch(store, a.version, root, a.check, digest=a.digest, identity=ident)
             print(f"patch #{r['id']}: {r['status']}: {r['detail']}")
             return 0 if r["status"] == "applied" else 1
 

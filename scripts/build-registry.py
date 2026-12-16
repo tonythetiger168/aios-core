@@ -12,6 +12,8 @@ the live site answers 404, starts empty.
 
 Every skill must scan clean (no high or medium findings). With --key, each skill is signed with
 that SSH key first; a signers file next to the skills (allowed_signers) is copied to the site.
+With --pq-identity (an AIOS identity.key, needs cryptography>=48), each skill also gets SKILL.pqsig,
+a post-quantum ML-DSA-65+Ed25519 signature; allowed_pq_signers next to the skills is copied too.
 """
 import argparse
 import hashlib
@@ -81,7 +83,7 @@ that adds a folder under <code>registry/</code>.</p>
 """
 
 
-def build(src: Path, out: Path, live: str | None, key: str | None, url: str) -> list[dict]:
+def build(src: Path, out: Path, live: str | None, key: str | None, url: str, pq_identity=None) -> list[dict]:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -99,14 +101,17 @@ def build(src: Path, out: Path, live: str | None, key: str | None, url: str) -> 
             work = Path(tmp) / folder.name
             shutil.copytree(folder, work)
             (work / sk.SIG_FILE).unlink(missing_ok=True)
+            (work / sk.PQ_SIG_FILE).unlink(missing_ok=True)
             if key:
                 sk.sign(work, key)
+            if pq_identity is not None:
+                sk.sign_pq(work, pq_identity)
             e = sk.publish(work, out)
             print(f"{sk.label(e['name'], e['version'])}  {e['sha256'][:12]}  "
                   f"{'signed' if e['signed'] else 'unsigned'}")
-    signers = src / "allowed_signers"
-    if signers.is_file():
-        shutil.copyfile(signers, out / "allowed_signers")
+    for name in ("allowed_signers", "allowed_pq_signers"):
+        if (src / name).is_file():
+            shutil.copyfile(src / name, out / name)
     entries = sk.read_index(str(out))
     (out / "index.html").write_text(page(entries, url), encoding="utf-8")
     (out / ".nojekyll").write_text("")
@@ -120,9 +125,20 @@ def main(argv=None) -> int:
     ap.add_argument("--live", help="the published registry to carry over (its URL, or a folder)")
     ap.add_argument("--url", help="the URL the site will be served at (shown in install commands)")
     ap.add_argument("--key", help="SSH private key to sign every skill with")
+    ap.add_argument("--pq-identity", help="AIOS identity.key to also sign every skill with (post-quantum)")
     a = ap.parse_args(argv)
     try:
-        entries = build(a.src, a.out, a.live, a.key, a.url or a.live or str(a.out))
+        ident = None
+        if a.pq_identity:
+            import aios_pqc
+            try:
+                ident = aios_pqc.Identity.load(a.pq_identity)
+            except (OSError, aios_pqc.PQError) as e:
+                raise sk.SkillError(f"--pq-identity: {e}") from None
+            if not ident.hybrid:
+                raise sk.SkillError("--pq-identity is classical only; make a post-quantum one with cryptography>=48")
+            print(f"signing with post-quantum identity {ident.fp}")
+        entries = build(a.src, a.out, a.live, a.key, a.url or a.live or str(a.out), ident)
     except sk.SkillError as e:
         print(f"cannot build the registry: {e}", file=sys.stderr)
         return 1

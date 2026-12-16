@@ -5509,6 +5509,8 @@ def parser() -> argparse.ArgumentParser:
     aios_improve.add_parser(sub, add_model_flags)
     import aios_assistant
     aios_assistant.add_parser(sub, add_model_flags)
+    import aios_backup
+    aios_backup.add_parser(sub)
     dmo = sub.add_parser("demo", help="run the scripted demo (risky tools are refused: no approver)")
     for p in (sv, dm, sw, nd):
         p.add_argument("--approvals", choices=["none", "console"], default="none",
@@ -5602,6 +5604,9 @@ def cli():
             ap.error(f"--nodes {a.nodes}: {e}")
     if a.cmd == "identity":
         raise SystemExit(identity_cmd(a.home, a.init, a.classical, a.export))
+    if a.cmd in ("backup", "restore"):
+        import aios_backup
+        raise SystemExit(aios_backup.main(a))
     if a.cmd == "node-keys":
         import aios_node
         if a.action == "list":

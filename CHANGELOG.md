@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Post-quantum crypto in more places**: `aios backup` / `aios restore` (new module `aios_backup`)
+  write a consistent snapshot of `aios.db` encrypted in ChaCha20-Poly1305 chunks, the file key sealed
+  with ML-KEM-768 + X25519 to the home's identity and any `--to` keys, and signed with ML-DSA-65 +
+  Ed25519; restore checks signature, digest and SQLite integrity first and keeps the old database.
+  `aios improve approve-patch --digest` pins the reviewed diff and the decision is signed with the
+  home's identity (`verify_receipt`). `scripts/build-registry.py --pq-identity` (secret
+  `AIOS_REGISTRY_PQ_IDENTITY`) gives every registry skill a `SKILL.pqsig`.
 - **AIOS assistant** (`aios assistant`, new module `aios_assistant`): a built-in agent (小管家) that
   reads this home's status, approvals, audit log, alerts, jobs, supervisor actions, `aios doctor` and
   command help through read-only tools, and answers with the exact commands for a person to run. It
