@@ -17,7 +17,10 @@ Where AIOS uses it:
   and nodes seal every request (token included) and the head every answer, so tasks, answers and
   the checkpoints of agents that move between nodes are not readable from recorded traffic later
   ("harvest now, decrypt later"), even though TLS in Python's ssl module is still classical. Pin
-  the head's key with `aios node --head-pq-pin FINGERPRINT` (printed by the head).
+  the head's key with `aios node --head-pq-pin FINGERPRINT` (printed by the head);
+- skills (SKILL.pqsig, also on the public registry), A2A between AIOS agents (aios_a2a);
+- backups of aios.db (`aios backup` / `aios restore`, aios_backup): sealed and signed;
+- self-patches a person approves (`aios improve approve-patch`): the decision is signed.
 
 Needs the optional `cryptography` package (>= 48 for ML-KEM / ML-DSA; `pip install aios-os[pqc]`).
 With an older `cryptography` the same files work in classical mode (Ed25519 / X25519 only) and say

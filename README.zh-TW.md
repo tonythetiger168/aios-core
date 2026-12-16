@@ -276,7 +276,8 @@ AIOS 代理在簽章與金鑰交換時使用後量子密碼學，而且一律與
 |---|---|---|
 | 簽章（審計錨點） | ML-DSA-65 **與** Ed25519，兩個都要驗證通過 | FIPS 204 |
 | 簽章（技能，`SKILL.pqsig`） | ML-DSA-65 **與** Ed25519 | FIPS 204 |
-| 金鑰交換（節點通訊、AIOS 代理之間的 A2A） | ML-KEM-768 **與** X25519，以 HKDF-SHA256 合成 ChaCha20-Poly1305 金鑰 | FIPS 203 |
+| 簽章（核准的自我修補、登錄庫技能） | ML-DSA-65 **與** Ed25519 | FIPS 204 |
+| 金鑰交換（節點通訊、AIOS 代理之間的 A2A、`aios.db` 備份） | ML-KEM-768 **與** X25519，以 HKDF-SHA256 合成 ChaCha20-Poly1305 金鑰 | FIPS 203 |
 
 ```bash
 pip install "aios-os[pqc]"                  # cryptography>=48（免費、開源）
@@ -289,6 +290,10 @@ aios doctor                                 # 顯示「post-quantum」與身分
 - **退回機制**：沒有安裝 `cryptography` 時 AIOS 照舊運作（只有 TLS 與雜湊鏈）。`cryptography` 舊於 48（沒有 ML-KEM／ML-DSA）時，身分只用 Ed25519／X25519，`aios doctor` 會註明。混合金鑰絕不接受只有傳統演算法的簽章。
 - **技能**：`aios skills sign FOLDER` 不加 `--key` 時，會用 home 的身分簽章並寫出 `SKILL.pqsig`（加 `--key` 則照舊產生 OpenSSH 的 `SKILL.sig`）。使用者把 `NAME FINGERPRINT` 加進 `<home>/allowed_pq_signers`（或 `$AIOS_SKILL_PQ_SIGNERS`）就能信任某位發布者；`scan`、`trust`、`install` 與 `--require-signed` 兩種簽章都接受，任何一個無效，整個技能就算無效。登錄庫的封存檔也會帶上 `SKILL.pqsig`。
 - **A2A**：`aios a2a-serve` 會在代理卡片裡以擴充 `urn:aios:a2a:pq-seal:v1` 公布 home 的公鑰。AIOS 呼叫端（`--a2a NAME=URL`）會用 ML-KEM-768+X25519 封裝每個 JSON-RPC 請求，token 放在信封裡；伺服器的每個回答與串流事件也都會封裝。其他 A2A 用戶端照常運作，除非伺服器加了 `--pq require`。用 `AIOS_A2A_PQ_PIN_<NAME>=FINGERPRINT` 釘選代理的金鑰；`AIOS_A2A_PQ=require` 會拒絕沒有金鑰的代理，`off` 則關閉封裝。
+- **備份**（`aios backup`／`aios restore`）：`aios.db` 存著記憶、對話、審計紀錄與核准，而備份通常放在 NAS 或雲端硬碟，正是「先錄下、日後解密」的典型目標。`aios backup --home H --out FILE [--to other.pub]` 取一份一致的快照（daemon 執行中也安全），用隨機檔案金鑰以 ChaCha20-Poly1305 分塊加密，把這把金鑰用 ML-KEM-768+X25519 封裝給 home 的身分與每個 `--to` 金鑰，再用 ML-DSA-65+Ed25519 簽章。`aios restore FILE --home H [--signer PUB] [--dry-run] [--force]` 先驗簽章才解密，接著檢查摘要與 SQLite 完整性，並把原本的 `aios.db` 保留在旁邊。沒有 `cryptography` 時會拒絕，而不是把資料庫以明文寫出。`identity.key` 絕不放進備份：請另外保存一份，它是打開備份的鑰匙。
+- **自我修補**：`aios improve patches` 會顯示每個修補的摘要；`aios improve approve-patch N --digest D` 會拒絕任何不是你看過的 diff。home 有身分時，這個決定（修補摘要、路徑、結果）會用 ML-DSA-65+Ed25519 簽章並與修補一起保存；審計紀錄寫明是哪把金鑰，`aios_improve.verify_receipt` 只要公鑰就能檢查。
+- **公開技能登錄庫**：`scripts/build-registry.py --pq-identity identity.key` 會為每個發布的技能寫出 `SKILL.pqsig`，並把 `allowed_pq_signers` 複製到網站。repo secret `AIOS_REGISTRY_PQ_IDENTITY` 放入身分檔時，登錄庫 workflow 就會這樣做。
+- **刻意不改的部分**：webhook、LINE 與 console 的檢查用 HMAC-SHA256，bot 平台用它們自己的 TLS。256 位元金鑰的對稱式演算法不會被已知的量子演算法破解（Grover 搜尋只讓強度減半），所以維持原樣。
 
 ## 照顧記憶
 
