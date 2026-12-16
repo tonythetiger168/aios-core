@@ -289,6 +289,7 @@ aios doctor                                 # 顯示「post-quantum」與身分
 - **退回機制**：沒有安裝 `cryptography` 時 AIOS 照舊運作（只有 TLS 與雜湊鏈）。`cryptography` 舊於 48（沒有 ML-KEM／ML-DSA）時，身分只用 Ed25519／X25519，`aios doctor` 會註明。混合金鑰絕不接受只有傳統演算法的簽章。
 - **技能**：`aios skills sign FOLDER` 不加 `--key` 時，會用 home 的身分簽章並寫出 `SKILL.pqsig`（加 `--key` 則照舊產生 OpenSSH 的 `SKILL.sig`）。使用者把 `NAME FINGERPRINT` 加進 `<home>/allowed_pq_signers`（或 `$AIOS_SKILL_PQ_SIGNERS`）就能信任某位發布者；`scan`、`trust`、`install` 與 `--require-signed` 兩種簽章都接受，任何一個無效，整個技能就算無效。登錄庫的封存檔也會帶上 `SKILL.pqsig`。
 - **A2A**：`aios a2a-serve` 會在代理卡片裡以擴充 `urn:aios:a2a:pq-seal:v1` 公布 home 的公鑰。AIOS 呼叫端（`--a2a NAME=URL`）會用 ML-KEM-768+X25519 封裝每個 JSON-RPC 請求，token 放在信封裡；伺服器的每個回答與串流事件也都會封裝。其他 A2A 用戶端照常運作，除非伺服器加了 `--pq require`。用 `AIOS_A2A_PQ_PIN_<NAME>=FINGERPRINT` 釘選代理的金鑰；`AIOS_A2A_PQ=require` 會拒絕沒有金鑰的代理，`off` 則關閉封裝。
+- **效能成本**：混合封裝讓每個節點或 A2A 請求多約 0.75-1 毫秒（一次模型呼叫要好幾秒），每個封裝的請求多約 1.6 KB；混合簽章是 3.4 KB。用 `scripts/bench-pqc.py` 可在自己的機器上量測；數據見 [docs/pqc-benchmark.zh-TW.md](docs/pqc-benchmark.zh-TW.md)。
 
 ## 照顧記憶
 

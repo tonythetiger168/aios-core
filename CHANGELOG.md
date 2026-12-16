@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Post-quantum crypto benchmark** (`scripts/bench-pqc.py`, docs/pqc-benchmark.md): keygen, sign/verify,
+  seal/open, sizes and real loopback node/A2A round trips for hybrid vs classical vs off. Hybrid adds
+  about 0.75-1 ms and 1.6 KB per sealed request; `cryptography` 51 signs ML-DSA about 4x faster than 50.
 - **AIOS assistant** (`aios assistant`, new module `aios_assistant`): a built-in agent (小管家) that
   reads this home's status, approvals, audit log, alerts, jobs, supervisor actions, `aios doctor` and
   command help through read-only tools, and answers with the exact commands for a person to run. It
